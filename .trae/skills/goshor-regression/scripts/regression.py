@@ -159,7 +159,14 @@ def deep_report(pg):
     pg.wait_for_selector(".rp-card", timeout=5000)
     cards = pg.locator(".rp-card").count()
     rows = pg.locator("#rpBody table tr").count()
-    return cards >= 4 and rows >= 2, f"汇总卡 {cards} 个（≥4），对比表 {rows} 行（含表头）"
+    # 本周无答题数据时，模块周对比按设计渲染空态文案而不是表格
+    # （answers 表可能整周为空，取决于本机最近练习时间），此时按通过处理。
+    empty = pg.locator("#rpBody .empty").count() > 0
+    ok = cards >= 4 and (rows >= 2 or empty)
+    detail = f"汇总卡 {cards} 个（≥4），对比表 {rows} 行（含表头）"
+    if empty:
+        detail += "，本周无数据→空态文案"
+    return ok, detail
 
 
 DEEP_CHECKS = {
