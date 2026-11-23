@@ -17,6 +17,10 @@ data/webview/
 data/logs/
 # 申论批改错题库（含个人作答与成绩，仅本地留存）
 /错题库/
+# 结项交付文档（二进制，随作业单独提交，不入库）
+/GOSHORE实验报告.docx
+/自动化工具试用报告.docx
+/参考文献*.docx
 
 # Python
 __pycache__/
