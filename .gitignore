@@ -19,7 +19,9 @@ data/logs/
 /错题库/
 # 结项交付文档（二进制，随作业单独提交，不入库）
 /GOSHORE实验报告.docx
+/GOSHORE实验报告.pdf
 /自动化工具试用报告.docx
+/自动化工具试用报告.pdf
 /参考文献*.docx
 
 # Python
