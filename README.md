@@ -84,7 +84,7 @@
 - **AI**：DeepSeek API（讲题 / 答疑 / 批改 / 抽题）。默认模型 `deepseek-flash`；看图（拍照识题、PDF 图形题）走 `deepseek_vision_model`，留空则自动跟随主模型
 - **移动端**：WebView 原生壳（轻量版，依赖电脑服务）；独立版用 Chaquopy 内置 Python 运行时 + three.js 三维渲染
 - **桌面端**：两条路径 —— ① PWA 安装（`manifest-desktop.webmanifest` + Service Worker + 离线页）；② **单文件 exe**（PyInstaller + pywebview/WebView2 原生窗口，免装 Python）
-- **测试**：pytest 1440 条 + 16 个前端静态校验器（node）+ Playwright 移动端 E2E；ruff 全绿，覆盖率 60%
+- **测试**：pytest 1483 条 + 16 个前端静态校验器（node）+ Playwright 移动端 E2E；ruff 全绿，覆盖率 60%
 
 ## 快速开始（首次使用顺序）
 
@@ -292,7 +292,7 @@ python tools/migrate_split.py             # 真迁移（约 15~45 秒）
 ## 测试与校验
 
 ```bash
-# 后端单元 / 接口测试（1440 条，跑在临时库上，不碰 data/*.db）
+# 后端单元 / 接口测试（1483 条，跑在临时库上，不碰 data/*.db）
 python -m pytest tests -q
 
 # 静态检查与覆盖率（配置见 pyproject.toml；开发依赖 pip install -r requirements-dev.txt）
