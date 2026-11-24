@@ -1256,7 +1256,11 @@ const ErrorGuard = {
       this._report("error", ev && (ev.error || ev.message), "未知脚本错误");
     }, true);
     window.addEventListener("unhandledrejection", (ev) => {
-      this._report("promise", ev && ev.reason, "未处理的 Promise 异常");
+      const r = ev && ev.reason;
+      // 切页时 AbortController 会主动中断在途请求，fetch 以 AbortError 拒绝属于正常控制流，
+      // 不该弹「后台操作失败：signal is aborted without reason」。
+      if (r && (r.name === "AbortError" || /abort/i.test(r.message || ""))) return;
+      this._report("promise", r, "未处理的 Promise 异常");
     });
   },
 };

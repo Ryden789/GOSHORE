@@ -3454,4 +3454,39 @@ def api_pk_list(code: str):
     return {"records": db.list_pk_records(code, limit=50), "best": db.pk_best(code)}
 
 
+# ---------------- 移动端在局域网访问时的账号占位 ----------------
+# 桌面版本质是单用户本机模式（data/user.db），没有账号体系；账号相关接口只存在于
+# Android 内置服务（android/.../goshor_server.py）。但 run.py --lan 打印的手机地址
+# 正是 /m/，而 /m/ 启动第一件事就是请求 /api/auth/me——缺了它，手机一打开就是
+# 「启动失败：404」。这里返回固定的游客身份，登录/注册明确拒绝并提示原因。
+_GUEST_ME = {"uid": 0, "username": None, "isGuest": True}
+
+
+@app.get("/api/auth/me")
+def api_auth_me():
+    return _GUEST_ME
+
+
+@app.get("/api/auth/profiles")
+def api_auth_profiles():
+    # 桌面版没有多账号，登录页的「本机已有账号」区域保持为空
+    return {"items": []}
+
+
+@app.post("/api/auth/logout")
+def api_auth_logout():
+    # 「以游客身份继续」走这里：桌面版本来就是游客单库
+    return _GUEST_ME
+
+
+@app.post("/api/auth/login")
+def api_auth_login():
+    raise HTTPException(403, "桌面版为单用户模式，请以游客身份继续")
+
+
+@app.post("/api/auth/register")
+def api_auth_register():
+    raise HTTPException(403, "桌面版为单用户模式，无需注册")
+
+
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

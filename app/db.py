@@ -2479,6 +2479,9 @@ def wrong_reason_distribution(conn: sqlite3.Connection | None = None) -> list[di
     own = conn is None
     if own:
         conn = connect()
+    # 口径必须与错题本列表（list_wrong_book）完全一致：只看真题、排除已移出。
+    # 否则同一页面里圆环写「10000 道错题」、列表写「共 5641 道」，两个数打架。
+    _ensure_wrong_dismissed(conn)
     rows = conn.execute(
         """SELECT CASE
                     WHEN COALESCE(w.reason,'') != '' THEN w.reason
@@ -2487,7 +2490,9 @@ def wrong_reason_distribution(conn: sqlite3.Connection | None = None) -> list[di
                   COUNT(*) c
            FROM (SELECT doc_id, MAX(id) mid FROM answers GROUP BY doc_id) s
            JOIN answers a ON a.id = s.mid AND a.correct = 0
+           JOIN documents d ON d.id = s.doc_id AND d.kind = '真题'
            LEFT JOIN wrong_reasons w ON w.doc_id = s.doc_id
+           WHERE s.doc_id NOT IN (SELECT doc_id FROM wrong_dismissed)
            GROUP BY r ORDER BY c DESC""").fetchall()
     if own:
         conn.close()
@@ -3146,13 +3151,23 @@ def _kaodian_mastery_all(module: str = "") -> list[dict]:
     mod_where = "AND d.module=?" if module else ""
     args = [module] if module else []
     # 考点维度：正确率/题量/最近练习（来自作答）
+    #
+    # 必须先把「作答 → 当前题目 id」解析成物化 CTE，再与 documents 等值 JOIN。
+    # 若把 _resolved_doc_sql 的 CASE(子查询) 直接写进 JOIN ON，SQLite 用不上索引，
+    # 只能拿 documents（真题 7 万行）做外层、对每条题号全表 SCAN answers（2 万行），
+    # 约 14 亿次比较，接口永不返回（实测 >300s，#/review 一直转圈）。
+    # MATERIALIZED 让 CASE 只按作答行算一遍；CROSS JOIN 固定「作答在前、题目在后」
+    # 的连接顺序，保证每条作答都走 documents 主键检索（实测 7.1 万题/2 万答 0.2s）。
     stat: dict[tuple, dict] = {}
     for r in conn.execute(
-        f"""SELECT d.module, d.kaodian,
-                   SUM(CASE WHEN a.correct IS NOT NULL THEN 1 ELSE 0 END) n,
-                   SUM(CASE WHEN a.correct=1 THEN 1 ELSE 0 END) ok,
-                   MAX(a.created_at) last_at
-            FROM answers a JOIN documents d ON d.id={_resolved_doc_sql('a')}
+        f"""WITH ans AS MATERIALIZED (
+                SELECT a.correct, a.created_at, {_resolved_doc_sql('a')} AS rid
+                FROM answers a)
+            SELECT d.module, d.kaodian,
+                   SUM(CASE WHEN ans.correct IS NOT NULL THEN 1 ELSE 0 END) n,
+                   SUM(CASE WHEN ans.correct=1 THEN 1 ELSE 0 END) ok,
+                   MAX(ans.created_at) last_at
+            FROM ans CROSS JOIN documents d ON d.id=ans.rid
             WHERE d.kind='真题' AND d.kaodian!='' {mod_where}
             GROUP BY d.module, d.kaodian""",
         args,

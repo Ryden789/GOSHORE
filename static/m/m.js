@@ -3986,6 +3986,9 @@ async function renderImport() {
 /* ---------- 疑点复核工作台 ---------- */
 
 async function renderDoubts(page = 1, status = "") {
+  // 路由在无子路径时传的是空串（#/doubts → renderDoubts("")），直接拼进 URL 会
+  // 变成 ?page= 被后端判为 422。这里归一成正整数。
+  page = Math.max(1, parseInt(page, 10) || 1);
   const d = await api(`/api/doubts?page=${page}&status=${encodeURIComponent(status)}`);
   const c = d.counts || {};
   const totalPages = Math.max(1, Math.ceil(d.total / 30));

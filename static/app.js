@@ -1032,7 +1032,8 @@ async function renderDoc(id, tabName) {
         };
         bindMark();
         // correct 必须原样透传三态：null 代表题库缺答案，后端不得当 false 落库。
-        api("/api/answer", { doc_id: id, selected: sel, correct, ms });
+        // 落库是「发出即不管」的写请求：切页 abort 时不能冒泡成未处理异常。
+        api("/api/answer", { doc_id: id, selected: sel, correct, ms }).catch(() => {});
       };
     });
 
@@ -2074,7 +2075,7 @@ async function renderArgumentQuiz() {
           <div class="arg-why">${esc(res.why)}</div>
           <button class="btn btn-primary" id="argQNext">${idx + 1 < draw.items.length ? "下一题 →" : "看结果"}</button>`;
         $("#argQNext", body).onclick = () => { idx++; showQ(); };
-      });
+      }).catch(() => {});   // 切页中断时静默放弃（api 已提示真实错误）
     };
 
     if (mode === "choice") {
@@ -2278,7 +2279,7 @@ async function renderPaper(auto = "") {
     bindExamSearch($("#examQuery"), sel, r.items);
     $("#examStart").disabled = false;
     $("#examMsg").textContent = `共 ${r.items.length} 套可选 · 每题约 53 秒的实战节奏自动计时`;
-  });
+  }).catch(() => {});   // 切页时请求被 abort 属正常控制流，不能冒泡成未处理异常
   $("#examStart").onclick = () => {
     const exam = $("#examSel").value;
     if (!exam) return;
@@ -2645,6 +2646,9 @@ async function runPaper(ids, opt = {}) {
   }
   const docs = res.items || [];
   const container = opt.container || $("#paperBody");
+  // 页面已切走或该页本就没有 #paperBody 时，原先会对 null 写 innerHTML，
+  // 用户只能看到「后台操作失败」。这里明确提示并退出，不再抛空指针。
+  if (!container) { toast("当前页面没有答题区，请从练习中心进入"); return; }
   if (!docs.length) { if (container) container.innerHTML = `<div class="panel">题目加载失败</div>`; return; }
   const exam = !!opt.examMode;                          // 考场模式：延迟结算 + 标准化答题卡
   /* 草稿对齐：/api/docs/batch 会剔除已不存在的题，这里把 answers 按同样顺序对齐 */
@@ -4528,7 +4532,7 @@ async function renderWordfill() {
         if (o.dataset.label === sel && !correct) o.classList.add("wrong");
       });
       const ms = Date.now() - run.startedAt;
-      api("/api/wordfill/answer", { qid: q.id, selected: sel, correct, ms });
+      api("/api/wordfill/answer", { qid: q.id, selected: sel, correct, ms }).catch(() => {});
 
       $("#wfAnalysis").innerHTML = `
         <div class="note-section">
@@ -6252,6 +6256,10 @@ async function renderMastery(module = "") {
       module: tr.dataset.module, kaodian: tr.dataset.kaodian, n: 10,
     });
     if (!res.ids.length) return alert("该考点暂无可用真题");
+    // runPaper 默认渲染到 #paperBody，掌握度页没有这个容器：不先腾出容器就会在
+    // show() 里对 null 写 innerHTML（用户侧只看到「后台操作失败」）。与考点树/
+    // 科技文献的进入方式保持一致。
+    view.innerHTML = `<div id="paperBody"></div>`;
     runPaper(res.ids, { title: `${tr.dataset.kaodian} 专项` });
   });
 }
@@ -6687,13 +6695,17 @@ async function renderAiAsk() {
         if (ev.target.closest("[data-del]")) return;
         await openSession(+el.dataset.id);
       };
-      el.querySelector("[data-del]").onclick = async ev => {
+      // data-del 挂在子元素 span 上，会话 id 必须从按钮自己身上取；
+      // 写成 el.dataset.del 会得到 undefined，拼进 URL 就是 /sessions/NaN。
+      const delBtn = el.querySelector("[data-del]");
+      delBtn.onclick = async ev => {
         ev.stopPropagation();
-        const sid = +el.dataset.del;
+        const sid = +delBtn.dataset.del;
         const s = sessions.find(x => x.id === sid);
         if (!confirm(`删除对话「${s ? s.title : sid}」？删除后不可恢复。`)) return;
         try {
-          await fetch(`/api/ai/sessions/${sid}`, { method: "DELETE" });
+          const r = await fetch(`/api/ai/sessions/${sid}`, { method: "DELETE" });
+          if (!r.ok && r.status !== 404) throw new Error(`服务器返回 ${r.status}`);
           sessions = sessions.filter(x => x.id !== sid);
           if (sid === currentId) { currentId = null; msgs = []; }
           drawSessions(); drawAll();
@@ -8627,7 +8639,7 @@ async function renderInterview() {
       if (box.style.display === "") {
         api("/api/interview/question/" + curQ.id).then(q => {
           box.innerHTML = `<b>参考思路</b><div style="margin-top:6px">${md(q.reference || "（暂无）")}</div>`;
-        });
+        }).catch(() => {});
       }
     };
     $("#ivGo").onclick = submit;
