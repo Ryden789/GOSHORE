@@ -36,6 +36,14 @@ def test_point_matches_contains_and_overlap():
     assert not eg.point_matches("冷链物流与电商", "科技支撑")
 
 
+def test_fuzzy_jaccard_allows_synonym_wording():
+    a = {"特色产业全产业链", "农业机械化智能化", "冷链物流与电商"}
+    b = {"特色产业", "农机智能化推广", "冷链物流"}
+    assert eg.fuzzy_jaccard(a, b) >= 0.5
+    assert eg.jaccard(a, b) == 0.0
+    assert eg.fuzzy_jaccard(set(), set()) == 1.0
+
+
 def test_build_stability_pass_and_fail():
     names = ["延伸产业链", "机械化智能化", "科技支撑", "销售渠道"]
     st = eg.build_stability([_run(9, names), _run(6, names), _run(7.5, names)], 1.5, 0.7)

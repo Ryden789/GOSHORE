@@ -138,6 +138,45 @@ def jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
+def _point_overlap(a: str, b: str) -> float:
+    """两个要点名的字面重合度：包含关系记 1，否则按字符集合重合系数（min 分母）。"""
+    na, nb = norm_name(a), norm_name(b)
+    if not na or not nb:
+        return 0.0
+    if na == nb or na in nb or nb in na:
+        return 1.0
+    sa, sb = set(na), set(nb)
+    return len(sa & sb) / min(len(sa), len(sb))
+
+
+def fuzzy_jaccard(a: set[str], b: set[str], threshold: float = 0.5) -> float:
+    """要点内容模糊重合度（补充诊断）：允许同义改写，按最大匹配贪心配对。
+
+    精确 Jaccard 仍作为门槛判定；该指标用于区分“内容漂移”和“只是命名措辞不同”。
+    """
+    left, right = list(a), list(b)
+    if not left and not right:
+        return 1.0
+    pairs: list[tuple[float, int, int]] = []
+    for i, x in enumerate(left):
+        for j, y in enumerate(right):
+            ov = _point_overlap(x, y)
+            if ov >= threshold:
+                pairs.append((ov, i, j))
+    pairs.sort(reverse=True)
+    used_i: set[int] = set()
+    used_j: set[int] = set()
+    matched = 0
+    for _ov, i, j in pairs:
+        if i in used_i or j in used_j:
+            continue
+        used_i.add(i)
+        used_j.add(j)
+        matched += 1
+    union = len(left) + len(right) - matched
+    return matched / union if union else 1.0
+
+
 def resolve_reference(category: str, use_bank: bool, question: str = QUESTION,
                       material: str = MATERIAL) -> tuple[str, str]:
     """有真题命中就用固定子项清单；否则返回空串走 AI 自拟要点。"""
@@ -196,6 +235,7 @@ def build_stability(results: list[dict], max_std: float, min_jaccard: float) -> 
     names = [{norm_name(pt["name"]) for pt in p.get("points", [])} for p in results]
     pairs = list(itertools.combinations(range(len(names)), 2))
     jac = [jaccard(names[i], names[j]) for i, j in pairs]
+    fuzzy = [fuzzy_jaccard(names[i], names[j]) for i, j in pairs]
     min_jac = min(jac) if jac else 1.0
     shared = set.intersection(*names) if names else set()
     return {
@@ -208,6 +248,9 @@ def build_stability(results: list[dict], max_std: float, min_jaccard: float) -> 
         "min_jaccard": round(min_jac, 4),
         "mean_jaccard": round(statistics.mean(jac), 4) if jac else 1.0,
         "pair_jaccards": [round(x, 4) for x in jac],
+        "fuzzy_min_jaccard": round(min(fuzzy), 4) if fuzzy else 1.0,
+        "fuzzy_mean_jaccard": round(statistics.mean(fuzzy), 4) if fuzzy else 1.0,
+        "fuzzy_pair_jaccards": [round(x, 4) for x in fuzzy],
         "shared_points": sorted(shared),
         "thresholds": {"max_std": max_std, "min_jaccard": min_jaccard},
         "passed": bool(std <= max_std and min_jac >= min_jaccard),
@@ -277,7 +320,9 @@ def render_report_md(report: dict) -> str:
     lines.append("")
     lines.append(f"- 总分序列：{'、'.join(f'{s:g}' for s in st['scores'])}")
     lines.append(f"- 均值 {st['mean_score']:.2f}，标准差 {st['std']:.2f}，极差 {st['score_range']:.2f}")
-    lines.append(f"- 要点两两 Jaccard 最低 {st['min_jaccard']:.2f}，均值 {st['mean_jaccard']:.2f}")
+    lines.append(f"- 要点精确 Jaccard 两两最低 {st['min_jaccard']:.2f}，均值 {st['mean_jaccard']:.2f}")
+    lines.append(f"- 要点内容模糊重合度（字面覆盖≥0.5，补充诊断）最低 {st.get('fuzzy_min_jaccard', 0):.2f}，"
+                 f"均值 {st.get('fuzzy_mean_jaccard', 0):.2f}")
     lines.append(f"- 每次都出现的要点 {len(st['shared_points'])} 条："
                  + ("；".join(st["shared_points"]) or "—"))
     lines.append(f"- 门槛：标准差 ≤ {st['thresholds']['max_std']:g} 且 Jaccard ≥ "
@@ -415,7 +460,8 @@ def main() -> int:
           + (" · 已临时关闭材料一致性约束" if args.legacy_guard else ""))
     print("  总分：" + "、".join(f"{s:g}" for s in scores))
     print(f"  均值 {st['mean_score']:.2f}　标准差 {st['std']:.2f}")
-    print(f"  要点 Jaccard 两两最低 {st['min_jaccard']:.2f}")
+    print(f"  要点精确 Jaccard 两两最低 {st['min_jaccard']:.2f}")
+    print(f"  要点内容模糊重合度最低 {st.get('fuzzy_min_jaccard', 0):.2f}")
     print(f"  每次都出现的要点 {len(st['shared_points'])} 条：" + ("；".join(st["shared_points"]) or "—"))
     for p in results:
         print(f"  · {p['score']:g} 分 / {p['level'] or '未标档'} / {len(p['points'])} 条要点")
