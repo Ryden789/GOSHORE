@@ -1,0 +1,36 @@
+GOSHORE 页面入口编码修复（ENC-001）验证记录
+日期：2026-12-27
+
+1. 三文件字节检查（修复后）
+static/index.html      BOM=False  head=b'<!DOCTYPE html>\n'
+static/m/index.html    BOM=False  head=b'<!DOCTYPE html>\n'
+static/sw.js           BOM=False  head=b'/* GOSHORE Servi'
+
+2. 防倒退守卫（tests/test_entry_encoding.py）
+- 人为在 static/m/index.html 前加回 6 个 BOM：2 failed, 2 passed（失败）
+- 恢复无 BOM 后：tests/test_entry_encoding.py + tests/test_notes_version.py 共 11 passed
+
+3. 浏览器渲染模式探针（Playwright Chromium，HTTP 响应带 charset=utf-8）
+- 6 个 BOM 的 index.html：{'compat': 'BackCompat', 'doctype': None}
+- 无 BOM 的 index.html：{'compat': 'CSS1Compat', 'doctype': 'html'}
+
+4. 旧缓存升级探针（goshor_server，预置 goshore-20261124-sl23-shell 旧缓存）
+- 旧缓存清理后：['goshore-20261227-sl24-shell']
+- CSS/JS 请求：cssStatus=200 jsStatus=200
+- 页面状态：sheets=2 oldHit=false compat=CSS1Compat doctype=html
+
+5. 移动资产重新打包核对（python scripts/build_mobile_assets.py --sample）
+- .tools/mobile_prep/mobile_assets_sample/web/m/index.html 与 static/m/index.html SHA-256 一致（a7e00a89dd1b038b…）
+- .tools/mobile_prep/mobile_assets_sample/web/sw.js 与 static/sw.js SHA-256 一致（5fce4e0e1a9d57d1…）
+- m/m.js、m/m.css 同样一致
+
+6. 全量 pytest
+- python -m pytest tests -q → 1487 passed, 1 warning in 223.27s
+
+7. Ruff
+- python -m ruff check . → All checks passed!
+
+8. 浏览器 E2E
+- 全量库（.tools/mobile_prep/goshor.db，667,480,064 B）运行：全部通过，含 ENC-001（ENC-002 为运行后补充，未含在该次运行）
+- 示例库（assets/content-sample.db，438 题）运行 1：ENC-001/ENC-002 通过，另 1 项既有偶发用例 N1 续做（桌面）：切页时 route() 强制落盘草稿 失败
+- 示例库运行 2（logs/2026-12-27-enc-e2e-sample.log）：E2E 全部通过，含 ENC-001 与 ENC-002
