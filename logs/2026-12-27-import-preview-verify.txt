@@ -1,0 +1,36 @@
+2026-12-27 题库质量和导入体验（QIP-001）验证记录
+
+1. 示例题库严格体检
+命令：python tools/check_content.py --db assets/content-sample.db --strict
+结果：退出码 0；真题 240 道，严重问题 0 道；重复选项提示已消除；剩余提示 14 条均为「选项仅标签（疑似图片题）」（已逐题核对图片可读），另有 1 条数量关系答案分布偏斜提示（非阻断）。
+数据修复：4 道旧导入占位题（imp-20260926103026-015 / 03043-028 / 03217-037 / 05511-007）清理 ［图］ 占位，options / sections / options_raw 同步；题量、题号、543 处图片引用不变。
+
+2. 示例图片题双端抽检
+抽检题：doc_id=146，qid=13504534，模块 判断推理，标题「属性规律-对称性（对称轴方向及双对称轴位置关系交替）」
+配图来源：90-图片/题目图/19599f24f228d13.png（assets/sample_img.zip，许可见 NOTICE.md）
+桌面端（Windows 软件版后端，vault_path 为空，回退随包 zip）：
+  GET /api/doc/146 -> src=/img?path=90-图片/题目图/19599f24f228d13.png
+  GET 图片 -> 200 image/png，21918 bytes，PNG 头校验通过
+独立 APK 服务端（goshor_server + 解压示例配图到 _IMG_DIR）：
+  GET /api/doc/146 -> 同一 qid 与 src
+  GET 图片 -> 200 image/png，21918 bytes，PNG 头校验通过
+全量图片引用：543 处全部存在于 assets/sample_img.zip，且文件头均可识别为图片。
+
+3. 导入预览/提交与示例质量测试
+命令：python -m pytest tests/test_import_preview.py tests/test_sample_quality.py -q
+结果：10 passed
+覆盖：
+- 预览同时列出重复导入、跨卷复用、缺答案、缺材料、缺配图及动作
+- 桌面 commit：预览 summary 与提交计数一致；重复跳过、跨卷独立入库、原题 id/qid 与作答/复习记录保留
+- 已有题库同题检测与原始 JSON 缺答案解析
+- 桌面 API /api/import/json/preview 与 /api/import/commit 闭环
+- APK 服务端 /api/import/json/preview 与 /api/import/commit 闭环（重复提交 saved=0）
+- 示例库无占位符、严格体检通过、配图可读、桌面示例图回退、解析器保留 /img?path= 与题号/材料
+
+4. 全量回归
+命令：python -m pytest tests -q
+结果：1510 passed, 1 warning（159.56 s）
+命令：python -m ruff check .
+结果：All checks passed!
+命令：python scripts/e2e_mobile.py
+结果：E2E 全部通过（42 路由零 JS 报错/零横向溢出；ENC-001/ENC-002 通过，当前缓存 goshore-20261227-sl26-shell）
