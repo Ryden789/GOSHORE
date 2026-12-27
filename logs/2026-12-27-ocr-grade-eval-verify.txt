@@ -1,0 +1,90 @@
+2026-12-27 手写 OCR 与评分评测验证记录
+========================================
+环境：Windows / Python 3.13.9 / 时区 Asia/Shanghai
+说明：密钥仅从环境变量读取，不打印、不落盘；本文件为人工汇总的命令输出摘要。
+
+§1 环境与探针
+--------------
+- rapidocr 3.10.0 / onnxruntime 1.20.1 / paddleocr 3.7.0 / paddlepaddle 3.3.1 / Pillow 12.3.0
+- PaddleOCR 默认 MKLDNN：predict 报 oneDNN ConvertPirAttribute2RuntimeAttribute（未静默降级，记录为失败）。
+- PaddleOCR 关闭 MKLDNN（enable_mkldnn=False）探针 e01：
+  init_status=OK init_ms=44518
+  run_status=OK elapsed_ms=84547.1 lines=18
+  line[0] score=0.9992 text=基层治理连着千家万户，要坚持以人民为中心，健全共建共治共享的社会治理制
+  line[1] score=0.9998 text=度。完善网格化管理、精细化服务、信息化支撑，畅通群众诉求表达渠道，把矛
+- RapidOCR 单份 e01 首跑：成功 1/1，字准确率 100.00%，CER 0.00%，行准确率 100.00%，耗时 4755 ms（含首跑预热）。
+
+§2 OCR 评测（合成样本基线，非真实手写准确率）
+--------------------------------------------
+样本生成：
+  python tools/ocr_toolkit/make_synth_eval.py --out-dir data/ocr_eval
+  输出：生成 20 份样本；类别 工整×5, 快速×5, 涂改×5, 弱光×5；字数 563–563；每份 18 行
+  manifest：kind=synthetic_handwriting，seed=20261227；首/末金标 sha256 前缀 0eae612ef096 / 29ee138aaf66
+  样本图片与金标在 data/ocr_eval/（已 .gitignore，不入库）
+
+基线命令：
+  python tools/ocr_toolkit/run_eval.py --engines rapid --out-json logs/eval_20261227_ocr_rapid.json --out-md logs/eval_20261227_ocr_rapid.md
+输出：
+  rapidocr:3.10.0: 成功 20/20，字准确率 99.95%，CER 0.05%，行准确率 98.61%，平均耗时 4533 ms
+  overall: gold_chars=11260 edit_distance=6 cer=0.000533 char_accuracy=0.999467
+           line_accuracy=0.986111 matched_lines=355 gold_lines=360
+           mean_manual_edit_chars=0.3 mean_elapsed_ms=4532.6 median=3908.3 p95=4963.9
+           init_ms=2764
+  by_split:
+    工整 字准确率 100.00% CER 0.00% 行准确率 100.00% 编辑 0.0/份 平均 3701 ms
+    快速 字准确率 100.00% CER 0.00% 行准确率 100.00% 编辑 0.0/份 平均 3623 ms
+    涂改 字准确率 99.79%  CER 0.21% 行准确率 94.44%  编辑 1.2/份 平均 3747 ms
+    弱光 字准确率 100.00% CER 0.00% 行准确率 100.00% 编辑 0.0/份 平均 7059 ms（e17 单份 16948 ms 拉高）
+  编辑构成：substitutions=1 insertions=0 deletions=5
+  混淆字对 Top20：振→握（1 次）
+  失败样例：e14 就业、教育→就业教育（2 删除）；e13 乡村振兴，要→乡村握兴要（振→握 + 逗号漏识）；
+            e12 最基本、最深沉→最基本最深沉（1 删除）；e15 就业、教育→就业教育（1 删除）
+
+可复现复跑：
+  python tools/ocr_toolkit/run_eval.py --engines rapid --out-json .tmp/eval_20261227_ocr_rapid_rerun.json --out-md .tmp/eval_20261227_ocr_rapid_rerun.md
+  rapidocr:3.10.0: 成功 20/20，字准确率 99.95%，CER 0.05%，行准确率 98.61%，平均耗时 3686 ms
+  指标对比（两次）：
+    gold_chars 11260 vs 11260 diff 0
+    edit_distance 6 vs 6 diff 0
+    cer 0.000533 vs 0.000533 diff 0.0
+    char_accuracy 0.999467 vs 0.999467 diff 0.0
+    line_accuracy 0.986111 vs 0.986111 diff 0.0
+    matched_lines 355 vs 355 diff 0
+    gold_lines 360 vs 360 diff 0
+    mean_manual_edit_chars 0.3 vs 0.3 diff 0.0
+
+真实授权照片定性冒烟（只读本机照片，未复制入库、无金标，不计算 CER）：
+  2026综应小图 78_small：OK / 1925.6 ms / 17 行 / 166 字 / 平均置信度 0.9102 / 3 行<0.8（0.727、0.797、0.561）
+  2025.3 照片 88_75：OK / 2697.1 ms / 23 行 / 382 字 / 平均置信度 0.9676 / 0 行<0.8
+  观察：输出混入印刷题干、页眉水印（如“F粉笔”）等非作答区域；真实连笔未量化。
+
+§3 评分评测（固定题目/材料/作答，DeepSeek deepseek-flash，temperature=0.2）
+--------------------------------------------------------------------------
+人工参考（评测者人工参考，非阅卷专家）：13/15；要点：延伸产业链、机械化智能化、科技支撑、销售渠道。
+
+有真题采分点（--label with_bank）：
+  命令：python scripts/eval_grade_consistency.py --runs 3 --label with_bank --human-score 13 --human-points "延伸产业链,机械化智能化,科技支撑,销售渠道" --report-json logs/eval_20261227_grade_with_bank.json --report-md logs/eval_20261227_grade_with_bank.md
+  采分点来源：真题库 2023-SC-SHI 第 1 题，5 条固定子项（各 3 分）
+  总分：9、6、7.5；均值 7.50；标准差 1.22；极差 3.00
+  要点 Jaccard 两两最低 1.00；每次都出现 5 条；稳定性判定：达标
+  准确性：均分偏差 -5.50；平均绝对误差 5.50；最大绝对误差 7.00
+  人工 4 要点名称覆盖 0/4（AI 被要求逐字照抄官方 5 条子项名；若按官方 5 条子项名核对为 5/5）
+  失败原因：官方子项包含固定 MATERIAL 未写的细节（制种公司/轧花厂/纺织厂、87.5%、酒庄旅游、骆驼小镇、分水枢纽引洪等），AI 系统性判部分命中/缺失。
+
+无真题采分点（--no-bank --label no_bank）：
+  命令：python scripts/eval_grade_consistency.py --runs 3 --no-bank --label no_bank --human-score 13 --human-points "延伸产业链,机械化智能化,科技支撑,销售渠道" --report-json logs/eval_20261227_grade_no_bank.json --report-md logs/eval_20261227_grade_no_bank.md
+  采分点来源：AI 自拟（每轮 8 条）
+  总分：13、13.5、14.5；均值 13.67；标准差 0.62；极差 1.50
+  要点 Jaccard 两两最低 0.14（均值 0.28）；每次都出现 2 条（特色产业全产业链、高标准农田建设）；稳定性判定：不达标
+  准确性：均分偏差 +0.67；平均绝对误差 0.67；最大绝对误差 1.50
+  人工 4 要点名称覆盖 1/4（仅机械化智能化字面命中；内容层面 8 条自拟要点命中 7 条）
+  失败原因：自拟要点命名/切分不稳定（葡萄酒文旅结合/融合、农机智能化推广/农业机械化智能化、科技特派员下乡/服务/科技特派员；科研院所试验站、耐旱品种推广非每轮出现）。
+
+§4 回归
+--------
+- python -m pytest tests -q：1523 passed, 1 warning in 91.94s（新增 13 条测试：tests/test_ocr_eval.py、tests/test_grade_eval_report.py）
+- python -m ruff check .：All checks passed（另单独检查 tools/ocr_toolkit、scripts/eval_grade_consistency.py 与新增测试：All checks passed）
+- python scripts/e2e_mobile.py：E2E 全部通过（42 路由零 JS 报错；ENC-001/002 通过；当前缓存 goshore-20261227-sl26-shell）
+- python tools/check_content.py --db assets/content-sample.db --strict：退出 0；240 道真题，严重 0，提示 14 条（选项仅标签 14 道、答案分布偏斜 1 道）
+- python scripts/eval_ai.py --min-score 95：golden 38 条，通过 38/38，得分 100.00（wrong_reason 9/9、shizheng_quiz 5/5、guide 6/6、essay_grade 12/12、cube_vision 6/6）
+- python tools/check_license_guard.py：[OK] 许可守卫通过：代码目录无 GPL 标记，reference_only/ 无源码，登记表完整
