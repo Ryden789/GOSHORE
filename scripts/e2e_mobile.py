@@ -9,12 +9,14 @@
   目标页」、开门守卫 → 每日一题 → 组卷做题（判分/跳过）→ 结算页闭环、
   游客/登录/备份导出接口冒烟。
 """
+import http.server
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -1604,6 +1606,103 @@ def check_browser():
             pc.close()
         except Exception as e:
             record(False, CHIP_NAME, f"异常：{e}")
+
+        # ---- ENC-001：入口 HTML 带 UTF-8 BOM 时，Chromium 会把 BOM 当文本节点，
+        #      doctype 失效并退回 BackCompat（CSS 选择器/盒模型随之异常）。
+        #      桌面 `/` 用临时静态服务器（带 charset=utf-8，与 FastAPI StaticFiles 一致），
+        #      移动 `/m/` 直接走 goshor_server。
+        RENDER_NAME = "ENC-001 入口渲染模式：桌面 / 与移动 /m/ 均为 CSS1Compat + html doctype"
+        desktop_srv = None
+        try:
+            class _StaticHandler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *a, **kw):
+                    super().__init__(*a, directory=str(WEB_DIR), **kw)
+
+                def guess_type(self, path):
+                    ctype = super().guess_type(path)
+                    if ctype.startswith("text/") or path.endswith(".js"):
+                        return ctype + "; charset=utf-8"
+                    return ctype
+
+                def log_message(self, *a):
+                    pass
+
+            desktop_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StaticHandler)
+            threading.Thread(target=desktop_srv.serve_forever, daemon=True).start()
+            desk_base = f"http://127.0.0.1:{desktop_srv.server_address[1]}"
+            RENDER_PROBE = ("() => ({compat: document.compatMode,"
+                            " doctype: document.doctype ? document.doctype.name : null})")
+            problems = []
+            for label, url in (("桌面 /", desk_base + "/"), ("移动 /m/", BASE + "/m/")):
+                rp = browser.new_page(viewport={"width": 390, "height": 844})
+                try:
+                    if label == "桌面 /":
+                        # 桌面页只验文档解析模式，拦掉非文档请求避免静态服务器上的 API 噪声
+                        rp.route("**/*", lambda route: route.continue_()
+                                 if route.request.resource_type == "document" else route.abort())
+                    rp.goto(url, wait_until="domcontentloaded", timeout=20000)
+                    m = rp.evaluate(RENDER_PROBE)
+                    if m.get("compat") != "CSS1Compat" or m.get("doctype") != "html":
+                        problems.append(f"{label} 渲染模式异常：{m}")
+                finally:
+                    rp.close()
+            record(not problems, RENDER_NAME,
+                   "；".join(problems) if problems
+                   else "桌面 / 与移动 /m/ 均为 CSS1Compat，doctype=html")
+        except Exception as e:
+            record(False, RENDER_NAME, f"异常：{e}")
+        finally:
+            if desktop_srv is not None:
+                desktop_srv.shutdown()
+                desktop_srv.server_close()
+
+        # ---- ENC-002：旧版本壳缓存存在时，新 SW 激活后应清理旧缓存，
+        #      且页面样式/脚本仍从当前版本正常加载（不被旧缓存毒化）。
+        OLD_NAME = "ENC-002 旧缓存升级：旧版本壳缓存被清理，CSS/JS 正常加载"
+        octx = None
+        try:
+            octx = browser.new_context(viewport={"width": 390, "height": 844})
+            op = octx.new_page()
+            op.goto(BASE + "/offline.html", wait_until="domcontentloaded", timeout=20000)
+            op.evaluate("""async () => {
+              const c = await caches.open('goshore-20261124-sl23-shell');
+              await c.put('/m/m.css', new Response('body{display:none!important}',
+                {headers: {'Content-Type': 'text/css'}}));
+              await c.put('/m/m.js', new Response('window.__OLD_CACHE_HIT__=true;',
+                {headers: {'Content-Type': 'application/javascript'}}));
+            }""")
+            op.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+            sw = op.evaluate("() => navigator.serviceWorker.ready.then(r => r.active && r.active.scriptURL)")
+            op.wait_for_function(
+                "async () => !(await caches.keys()).some(k => k.includes('20261124-sl23'))",
+                timeout=30000)
+            keys = op.evaluate("() => caches.keys()")
+            cur_ver = re.search(r'const VERSION = "goshore-([^"]+)"',
+                                (WEB_DIR / "sw.js").read_text(encoding="utf-8")).group(1)
+            res = op.evaluate("""async (ver) => {
+              const css = await fetch('/m/m.css?v=' + ver);
+              const js = await fetch('/m/m.js?v=' + ver);
+              return {cssStatus: css.status, jsStatus: js.status,
+                      sheets: document.styleSheets.length,
+                      oldHit: !!window.__OLD_CACHE_HIT__};
+            }""", cur_ver)
+            problems = []
+            if not sw or not sw.endswith("/sw.js"):
+                problems.append(f"SW 未激活：{sw}")
+            if any("20261124-sl23" in k for k in keys):
+                problems.append(f"旧缓存未清理：{keys}")
+            if res.get("cssStatus") != 200 or res.get("jsStatus") != 200:
+                problems.append(f"CSS/JS 加载异常：{res}")
+            if res.get("sheets", 0) < 1 or res.get("oldHit"):
+                problems.append(f"样式未生效或命中旧 JS：{res}")
+            record(not problems, OLD_NAME,
+                   "；".join(problems) if problems
+                   else f"旧缓存已清理，当前缓存 {keys}，CSS/JS 200，样式表 {res.get('sheets')} 个")
+        except Exception as e:
+            record(False, OLD_NAME, f"异常：{e}")
+        finally:
+            if octx is not None:
+                octx.close()
 
         browser.close()
 
