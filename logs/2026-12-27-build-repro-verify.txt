@@ -1,0 +1,49 @@
+GOSHORE 可复现构建与覆盖升级（BLD-001）验证记录
+日期：2026-12-27
+源码提交：efeafdb（build: 提供可复现的 Android 示例构建入口与发布元数据）
+
+1. 干净检出构建（git worktree add --detach .tools/clean-wt efeafdb）
+   - 环境：无 .tools/、无 data/settings.json、无 android/local.properties；SDK 显式 --sdk-dir D:/GOSHORE/.android-sdk
+   - 命令：python scripts/build_android.py --sample --variant debug --sdk-dir D:/GOSHORE/.android-sdk
+   - 结果：BUILD SUCCESSFUL in 55s；APK 33,516,786 B，sha256=ad3450a5c70fdf386f5a7a38ce854525646713208dc38a2642075a4c4e81d8b4
+   - build.json：commit=efeafdb5ca8a、dirty=false、version=1.7(vc8)、native-code=arm64-v8a、signer=CN=Android Debug、signer_sha256=698a2e6209d6c241d275c5313cb356f19b3379e4f962186968965394a97077ab、verified=true
+   - 构建后 git status --porcelain 为空（Chaquopy pip 临时目录已自动清理）
+   - 缺图校验：删除 1 张引用图后 rc=1，输出「引用图片 543 个，存在 542 个」「缺少 1 张配图：90-图片/公式图/formula-00adf35fe2c99abc.png」「配图引用校验失败」
+   - 示例库隔离：--sample 写入 .tools/mobile_prep/sample_prep/goshor.db；完整预置库 .tools/mobile_prep/goshor.db 保持 667,480,064 B 未被覆盖
+
+2. 示例配图显式输入
+   - assets/sample_img.zip：543 张图，7,990,800 B，sha256=dacafde6359060d08f4ba09a373795e2f4e701586ad6310bc5791bca169c9f1a
+   - 生成命令：python tools/make_sample_images.py --vault "D:/人文/kaogongzhentizhengliu"
+
+3. 升级候选包（干净工作树，release 变体，与 v17 示例包同 debug 证书）
+   - 命令：python scripts/build_android.py --sample --variant release --version-code 9 --version-name 1.8 --keystore <debug.keystore> --keystore-password android --key-alias androiddebugkey --sdk-dir D:/GOSHORE/.android-sdk
+   - 结果：BUILD SUCCESSFUL in 1m33s；APK 32,884,688 B，sha256=292dd4ab5060eafad53dd30d10782567db977ec3f0e729e3adf147b8adfbeb2c
+   - build.json：commit=efeafdb5ca8a、dirty=false、version=1.8(vc9)、signer_sha256=698a2e6209d6c241d275c5313cb356f19b3379e4f962186968965394a97077ab、schemes=[v2]、verified=true
+   - 未提供签名口令时 release 构建 rc=1 并明确提示需要 GOSHORE_KEYSTORE/GOSHORE_KEYSTORE_PASSWORD/GOSHORE_KEY_ALIAS
+
+4. 签名兼容性核对（apksigner verify --print-certs）
+   - 旧公开版 dist/goshor-sample-20261026-p1.apk：CN=GOSHORE，sha256=495542490d2b15fa5241872bd487682e0671b3b924d08fdfffafb052603b9621，versionCode=5
+   - 旧示例版 dist/goshor-sample-20261115-v17.apk：CN=Android Debug，sha256=698a2e6209d6c241d275c5313cb356f19b3379e4f962186968965394a97077ab，versionCode=8
+   - 新候选包：CN=Android Debug，sha256=698a2e6209d6c241d275c5313cb356f19b3379e4f962186968965394a97077ab，versionCode=9
+   - 结论：候选包与 v17 同证书且 versionCode 更高，可在 v17 上覆盖升级；与旧公开版证书不同，不能直接覆盖，历史 keystore 口令不可得
+
+5. 桌面 exe 干净构建与首次启动（干净工作树）
+   - 命令：python tools/build_desktop_exe.py --keep → dist/GOSHORE上岸工作台.exe 131.8 MB（内置 5 个申论真题库 + content-sample.db 438 题）
+   - 干净用户目录：LOCALAPPDATA/APPDATA/USERPROFILE 指向 .tools/clean_user，TEMP 指向工作区内可写目录
+   - 运行：GOSHORE上岸工作台.exe --selftest --port 8799
+   - 结果：启动自检 6/6 通过；探活/首页/pywebview 全部 PASS；首次启动自动放置示例库 content.db（documents=438）；日志见 .tools/clean_user/.../logs/desktop-20261227.log
+
+6. Windows 旧数据目录升级验证
+   - 用旧 exe（dist/GOSHORE-desktop.exe，2026-11-15）在干净用户目录 .tools/upgrade_user 首次启动并生成 data/
+   - 在旧数据目录写入测试记录：answers(upgrade-q1, A, 1)、marks(upgrade-q1, wrong)、doc_notes(升级笔记测试)、paper_drafts(normal, 升级草稿)
+   - 用新 exe 在同一数据目录运行 --selftest --port 8797：启动自检 6/6 通过；四条记录逐项一致；content.db documents=438
+
+7. Android 升级/真机项（未完成，环境受限）
+   - 本地 AVD goshor34（x86_64 / Android 14）启动报错：x86_64 emulation currently requires hardware acceleration；Android Emulator hypervisor driver is not installed
+   - 当前环境无真机连接，因此「旧公开版创建作答/错题/笔记/草稿 → 覆盖安装 → 真机拍照/选图/取消」未执行
+   - 已有部分佐证：tests/test_backup_manifest.py 等备份相关测试随全量 pytest 通过；候选包 apksigner verify 通过
+   - 公开升级路径建议：v17 调试渠道可直接覆盖；旧公开版 CN=GOSHORE 渠道在找回签名或验证备份导出/恢复流程前，不发布同包名覆盖升级
+
+8. 回归
+   - python -m pytest tests -q → 1495 passed, 1 warning in 186.98s
+   - python -m ruff check . → All checks passed!
