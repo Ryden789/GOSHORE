@@ -1,25 +1,32 @@
 #!/usr/bin/env python
-# -*- coding: utf-8 -*-
-"""申论批改稳定性评测：同一题同一作答连批 N 次，看分数漂移与要点一致性。
+"""申论批改稳定性与准确性评测：固定题目/材料/作答，连批 N 次。
 
-这是**联网**脚本（需要 DeepSeek API Key），一次性人工跑，不进 CI：
+这是**联网**脚本（需要 DeepSeek API Key，优先读设置，其次环境变量 DEEPSEEK_API_KEY），
+一次性人工跑，不进 CI：
 
     python scripts/eval_grade_consistency.py                     # 默认 3 次
     python scripts/eval_grade_consistency.py --runs 5            # 多批几次更稳
     python scripts/eval_grade_consistency.py --category sl_dazuowen --total 40
+    python scripts/eval_grade_consistency.py --no-bank           # 无真题采分点（AI 自拟）
+    python scripts/eval_grade_consistency.py --no-bank \
+        --human-score 13 --human-points "延伸产业链,机械化智能化,科技支撑,销售渠道" \
+        --report-json logs/eval_grade_nobank.json --report-md logs/eval_grade_nobank.md
 
 门槛（设计文档 G1）：
   - 总分标准差 ≤ 1.5
   - 得分点名称两两 Jaccard ≥ 0.7
 
 低于门槛退出码 1，方便肉眼判断这次改动是否让评分更漂。
+稳定性（标准差、Jaccard）与准确性（相对人工参考的分数偏差、要点覆盖）分节报告。
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
 import itertools
 import json
+import os
 import re
 import statistics
 import sys
@@ -91,8 +98,190 @@ async def grade_once(category: str, total: float, reference: str) -> dict | None
     return essay_rubric.parse_grade_json(raw)
 
 
+def parse_human_points(raw: str) -> list[str]:
+    return [x.strip() for x in re.split(r"[,，;；\n]+", raw or "") if x.strip()]
+
+
+def point_matches(ai_name: str, human_point: str) -> bool:
+    """判断 AI 要点名是否覆盖人工参考要点：包含关系或字符重合系数 ≥ 0.7。"""
+    a, h = norm_name(ai_name), norm_name(human_point)
+    if not a or not h:
+        return False
+    if a == h or h in a or a in h:
+        return True
+    sa, sh = set(a), set(h)
+    if not sa or not sh:
+        return False
+    return len(sa & sh) / min(len(sa), len(sh)) >= 0.7
+
+
+def match_human_points(ai_names: set[str], human_points: list[str]) -> list[dict]:
+    out = []
+    for hp in human_points:
+        hit = sorted(n for n in ai_names if point_matches(n, hp))
+        out.append({"human_point": hp, "matched": bool(hit), "matched_ai_points": hit})
+    return out
+
+
+def build_stability(results: list[dict], max_std: float, min_jaccard: float) -> dict:
+    scores = [float(p["score"]) for p in results]
+    std = statistics.pstdev(scores) if len(scores) > 1 else 0.0
+    names = [{norm_name(pt["name"]) for pt in p.get("points", [])} for p in results]
+    pairs = list(itertools.combinations(range(len(names)), 2))
+    jac = [jaccard(names[i], names[j]) for i, j in pairs]
+    min_jac = min(jac) if jac else 1.0
+    shared = set.intersection(*names) if names else set()
+    return {
+        "scores": scores,
+        "mean_score": round(statistics.mean(scores), 4),
+        "std": round(std, 4),
+        "min_score": min(scores),
+        "max_score": max(scores),
+        "score_range": round(max(scores) - min(scores), 4),
+        "min_jaccard": round(min_jac, 4),
+        "mean_jaccard": round(statistics.mean(jac), 4) if jac else 1.0,
+        "pair_jaccards": [round(x, 4) for x in jac],
+        "shared_points": sorted(shared),
+        "thresholds": {"max_std": max_std, "min_jaccard": min_jaccard},
+        "passed": bool(std <= max_std and min_jac >= min_jaccard),
+    }
+
+
+def build_accuracy(results: list[dict], human_score: float | None,
+                   human_points: list[str], human_note: str = "") -> dict | None:
+    """准确性：相对人工参考的分数偏差与要点覆盖，与稳定性分开。"""
+    if human_score is None and not human_points:
+        return None
+    scores = [float(p["score"]) for p in results]
+    mean_score = statistics.mean(scores) if scores else 0.0
+    union_names: set[str] = set()
+    for p in results:
+        union_names.update(norm_name(pt["name"]) for pt in p.get("points", []))
+    out: dict = {
+        "human_note": human_note or "评测者人工参考（非阅卷专家）",
+        "human_score": human_score,
+        "human_points": human_points,
+    }
+    if human_score is not None:
+        errors = [s - human_score for s in scores]
+        out.update({
+            "mean_score": round(mean_score, 4),
+            "mean_error": round(statistics.mean(errors), 4),
+            "mean_abs_error": round(statistics.mean(abs(e) for e in errors), 4),
+            "max_abs_error": round(max(abs(e) for e in errors), 4),
+            "score_errors": [round(e, 4) for e in errors],
+        })
+    if human_points:
+        matches = match_human_points(union_names, human_points)
+        covered = [m["human_point"] for m in matches if m["matched"]]
+        out.update({
+            "point_matches": matches,
+            "covered_count": len(covered),
+            "human_point_count": len(human_points),
+            "coverage": round(len(covered) / len(human_points), 4),
+            "ai_point_union": sorted(union_names),
+        })
+    return out
+
+
+def _fmt_points(p: dict) -> str:
+    pts = p.get("points") or []
+    return "；".join(
+        f"{pt.get('name', '')}({pt.get('status', '')},{pt.get('score', '')}/{pt.get('full', '')})"
+        for pt in pts) or "—"
+
+
+def render_report_md(report: dict) -> str:
+    st = report["stability"]
+    ac = report.get("accuracy")
+    lines: list[str] = []
+    lines.append("# 申论批改稳定性与准确性评测报告")
+    lines.append("")
+    lines.append(f"- 生成时间：{report['generated_at']}")
+    lines.append(f"- 标签：{report.get('label') or '—'}")
+    lines.append(f"- 固定输入：题型 `{report['params']['category']}`，满分 {report['params']['total']:g}，"
+                 f"连批 {report['params']['runs']} 次，采分点来源 `{report['reference_origin']}`")
+    lines.append(f"- 可复跑参数：`{report['params']['command']}`")
+    lines.append("- 说明：稳定性与准确性分开报告；准确性以固定人工参考核对，不把模型输出当金标。")
+    lines.append("")
+    lines.append("## 1. 稳定性")
+    lines.append("")
+    lines.append(f"- 总分序列：{'、'.join(f'{s:g}' for s in st['scores'])}")
+    lines.append(f"- 均值 {st['mean_score']:.2f}，标准差 {st['std']:.2f}，极差 {st['score_range']:.2f}")
+    lines.append(f"- 要点两两 Jaccard 最低 {st['min_jaccard']:.2f}，均值 {st['mean_jaccard']:.2f}")
+    lines.append(f"- 每次都出现的要点 {len(st['shared_points'])} 条："
+                 + ("；".join(st["shared_points"]) or "—"))
+    lines.append(f"- 门槛：标准差 ≤ {st['thresholds']['max_std']:g} 且 Jaccard ≥ "
+                 f"{st['thresholds']['min_jaccard']:g} → **{'达标' if st['passed'] else '不达标'}**")
+    lines.append("")
+    lines.append("## 2. 准确性（人工参考核对）")
+    lines.append("")
+    if not ac:
+        lines.append("本次未提供人工参考分数/要点，未计算准确性。")
+    else:
+        lines.append(f"- 人工参考：{ac.get('human_note', '')}")
+        if ac.get("human_score") is not None:
+            lines.append(f"- 人工参考分数 {ac['human_score']:g}；AI 均分 {ac.get('mean_score', 0):.2f}，"
+                         f"均分偏差 {ac.get('mean_error', 0):+.2f}，平均绝对误差 {ac.get('mean_abs_error', 0):.2f}，"
+                         f"最大绝对误差 {ac.get('max_abs_error', 0):.2f}")
+        if ac.get("human_points"):
+            lines.append(f"- 人工要点覆盖 {ac['covered_count']}/{ac['human_point_count']}"
+                         f"（覆盖率 {ac['coverage'] * 100:.1f}%）")
+            for m in ac.get("point_matches", []):
+                status = "命中" if m["matched"] else "未命中"
+                hit = "、".join(m["matched_ai_points"]) or "—"
+                lines.append(f"  - {m['human_point']}：{status}（AI 对应：{hit}）")
+    lines.append("")
+    lines.append("## 3. 逐次明细")
+    lines.append("")
+    for i, p in enumerate(report["runs"], 1):
+        lines.append(f"### 第 {i} 次")
+        lines.append("")
+        lines.append(f"- 总分 {p['score']:g}，档位 {p.get('level') or '未标档'}，"
+                     f"要点 {len(p.get('points') or [])} 条")
+        lines.append(f"- 要点：{_fmt_points(p)}")
+        if p.get("summary"):
+            lines.append(f"- 总评：{p['summary']}")
+        lines.append("")
+    lines.append("## 4. 固定输入")
+    lines.append("")
+    lines.append("### 题目")
+    lines.append("")
+    lines.append(report["fixed_input"]["question"])
+    lines.append("")
+    lines.append("### 作答")
+    lines.append("")
+    lines.append(report["fixed_input"]["answer"])
+    lines.append("")
+    ref = report["fixed_input"].get("reference") or ""
+    lines.append("### 采分点参考")
+    lines.append("")
+    lines.append(ref if ref else "（无真题采分点，由 AI 自拟）")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _ensure_api_key() -> bool:
+    s = ai.load_settings()
+    if s.get("deepseek_api_key"):
+        return True
+    env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not env_key:
+        return False
+    orig = ai.load_settings
+
+    def _patched():
+        d = orig()
+        if not d.get("deepseek_api_key"):
+            d["deepseek_api_key"] = env_key
+        return d
+
+    ai.load_settings = _patched
+    return True
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="申论批改稳定性评测（联网）")
+    ap = argparse.ArgumentParser(description="申论批改稳定性与准确性评测（联网）")
     ap.add_argument("--runs", type=int, default=3, help="连批次数，默认 3")
     ap.add_argument("--category", default="sl_guina")
     ap.add_argument("--total", type=float, default=15.0)
@@ -100,12 +289,20 @@ def main() -> int:
     ap.add_argument("--max-std", type=float, default=1.5)
     ap.add_argument("--no-bank", action="store_true",
                     help="即使命中真题库也不用固定子项（测 AI 自拟要点的稳定性）")
+    ap.add_argument("--human-score", type=float, default=None,
+                    help="人工参考分数（仅用于准确性核对，不影响稳定性门槛）")
+    ap.add_argument("--human-points", default="",
+                    help="人工参考要点，逗号/分号分隔，如：延伸产业链,机械化智能化")
+    ap.add_argument("--human-note", default="评测者人工参考（非阅卷专家）")
+    ap.add_argument("--label", default="", help="报告标签，如 with_bank / no_bank")
+    ap.add_argument("--report-json", default="", help="机读报告输出路径")
+    ap.add_argument("--report-md", default="", help="人读报告输出路径")
     args = ap.parse_args()
 
     if args.category not in essay_rubric.RUBRICS:
         ap.error(f"未知题型 {args.category}，可选：{', '.join(essay_rubric.RUBRICS)}")
-    if not ai.load_settings()["deepseek_api_key"]:
-        print("未配置 DeepSeek API Key，先在「设置」里填好再跑（此脚本必须联网）。",
+    if not _ensure_api_key():
+        print("未配置 DeepSeek API Key，先在「设置」里填好或设置环境变量 DEEPSEEK_API_KEY 再跑（此脚本必须联网）。",
               file=sys.stderr)
         return 2
 
@@ -123,27 +320,72 @@ def main() -> int:
             return 2
         results.append(p)
 
-    scores = [float(p["score"]) for p in results]
-    std = statistics.pstdev(scores) if len(scores) > 1 else 0.0
-    names = [{norm_name(pt["name"]) for pt in p["points"]} for p in results]
-    pairs = list(itertools.combinations(range(len(names)), 2))
-    jac = [jaccard(names[i], names[j]) for i, j in pairs]
-    min_jac = min(jac) if jac else 1.0
-    shared = set.intersection(*names) if names else set()
+    st = build_stability(results, args.max_std, args.min_jaccard)
+    human_points = parse_human_points(args.human_points)
+    accuracy = build_accuracy(results, args.human_score, human_points, args.human_note)
+    scores = st["scores"]
 
     print()
     print(f"题型 {args.category}（满分 {args.total:g}）· 采分点来源 {origin} · 连批 {args.runs} 次")
     print("  总分：" + "、".join(f"{s:g}" for s in scores))
-    print(f"  均值 {statistics.mean(scores):.2f}　标准差 {std:.2f}")
-    print(f"  要点 Jaccard 两两最低 {min_jac:.2f}")
-    print(f"  每次都出现的要点 {len(shared)} 条：" + ("；".join(sorted(shared)) or "—"))
+    print(f"  均值 {st['mean_score']:.2f}　标准差 {st['std']:.2f}")
+    print(f"  要点 Jaccard 两两最低 {st['min_jaccard']:.2f}")
+    print(f"  每次都出现的要点 {len(st['shared_points'])} 条：" + ("；".join(st["shared_points"]) or "—"))
     for p in results:
         print(f"  · {p['score']:g} 分 / {p['level'] or '未标档'} / {len(p['points'])} 条要点")
+    if accuracy:
+        print("  准确性（人工参考）：", end="")
+        parts = []
+        if accuracy.get("human_score") is not None:
+            parts.append(f"均分偏差 {accuracy['mean_error']:+.2f}，"
+                         f"平均绝对误差 {accuracy['mean_abs_error']:.2f}")
+        if accuracy.get("human_points"):
+            parts.append(f"要点覆盖 {accuracy['covered_count']}/{accuracy['human_point_count']}"
+                         f"（{accuracy['coverage'] * 100:.1f}%）")
+        print("；".join(parts))
 
-    ok = std <= args.max_std and min_jac >= args.min_jaccard
+    ok = st["passed"]
     print()
     print(f"判定：{'达标' if ok else '不达标'}"
           f"（标准差 ≤{args.max_std:g} 且 Jaccard ≥{args.min_jaccard:g}）")
+
+    if args.report_json or args.report_md:
+        report = {
+            "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "label": args.label or ("no_bank" if args.no_bank else "with_bank"),
+            "params": {
+                "category": args.category,
+                "total": args.total,
+                "runs": args.runs,
+                "no_bank": args.no_bank,
+                "reference_origin": origin,
+                "min_jaccard": args.min_jaccard,
+                "max_std": args.max_std,
+                "human_score": args.human_score,
+                "human_points": human_points,
+                "human_note": args.human_note,
+                "command": "python scripts/eval_grade_consistency.py " + " ".join(sys.argv[1:]),
+            },
+            "reference_origin": origin,
+            "fixed_input": {
+                "question": QUESTION,
+                "material": MATERIAL,
+                "answer": ANSWER,
+                "reference": reference,
+            },
+            "stability": st,
+            "accuracy": accuracy,
+            "runs": results,
+        }
+        if args.report_json:
+            pj = Path(args.report_json)
+            pj.parent.mkdir(parents=True, exist_ok=True)
+            pj.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        if args.report_md:
+            pm = Path(args.report_md)
+            pm.parent.mkdir(parents=True, exist_ok=True)
+            pm.write_text(render_report_md(report), encoding="utf-8")
+        print(f"报告：{args.report_json or '—'} / {args.report_md or '—'}")
     return 0 if ok else 1
 
 
