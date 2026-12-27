@@ -129,3 +129,29 @@ OGE-002 回归：
 - python tools/check_content.py --db assets/content-sample.db --strict：退出 0；240 道真题，严重 0，提示 14 条
 - python scripts/eval_ai.py --min-score 95：38/38，100.00 分
 - python tools/check_license_guard.py：通过
+
+§6 OGE-003 无真题要点稳定性实验（2026-12-27）
+--------------------------------------------
+候选实验（default 无真题，均连批 3 次）：
+  基线：13 / 13.5 / 14.5，std 0.62，精确 Jaccard 最低 0.14 / 均值 0.28，人工偏差 +0.67
+  A temperature=0：13 / 13.5 / 13，std 0.24，Jaccard 0.07 / 0.17，偏差 +0.17
+  B 5条材料原文2-8字：13.5 / 13.5 / 13，std 0.24，Jaccard 0.43 / 0.59，偏差 +0.33
+  C temp0+B：13.5 / 13.5 / 13，std 0.24，Jaccard 0.38 / 0.46，偏差 +0.33
+  B6 6条材料原文2-6字：13.5 / 13 / 12.5，std 0.41，Jaccard 0.50 / 0.57，偏差 0.00
+  B4 5条4-6字：13.5 / 13.5 / 13.5，std 0.00，Jaccard 0.25 / 0.45，偏差 +0.50
+  B5 5条单短语：13.5 / 12 / 14，std 0.85，Jaccard 0.17 / 0.30，偏差 +0.17
+独立复测 B6：
+  gx：14 / 15 / 14，std 0.47，精确 Jaccard 最低 0.09 / 均值 0.26（基线 0.50 / 0.53）→ 退化，否决
+  fj（无真题模式）：2 次有效解析 14 / 14（1 次解析失败），Jaccard 0.71
+内容模糊重合度 fuzzy_jaccard（threshold=0.5，补充诊断，不替代精确门槛）：
+  default 无真题：精确最低 0.14，模糊最低 0.60 / 均值 0.72
+  gx：精确最低 0.08，模糊最低 0.75 / 均值 0.83
+结论：提示词/温度约束无跨题稳定收益，不修改生产提示词；新增 fuzzy_jaccard 指标与测试；
+      下一步结构性方案（固定 rubric 缓存/归一化/人工确认）再独立复测。
+OGE-003 回归：
+- python -m pytest tests -q：1527 passed
+- python -m ruff check .：All checks passed
+- python scripts/e2e_mobile.py：通过
+- python tools/check_content.py --db assets/content-sample.db --strict：退出 0
+- python scripts/eval_ai.py --min-score 95：38/38，100.00 分
+- python tools/check_license_guard.py：通过
