@@ -1170,6 +1170,28 @@ class _Handler(BaseHTTPRequestHandler):
                         self._err(404)
                     else:
                         self._json(it)
+            elif path == "/api/essay/weak":
+                # L3：申论薄弱采分点复习队列（与桌面 /api/essay/weak 同构）
+                try:
+                    lim = int(q("limit", "100") or 100)
+                except ValueError:
+                    lim = 100
+                self._json({
+                    "items": db.list_essay_weak_points(
+                        q("category"), q("due_only") in ("1", "true", "True"), lim),
+                    "summary": db.essay_weak_summary(),
+                })
+            elif path.startswith("/api/essay/weak/"):
+                try:
+                    wid = int(path.rsplit("/", 1)[1])
+                except ValueError:
+                    self._err(404)
+                else:
+                    it = db.get_essay_weak_detail(wid)
+                    if not it:
+                        self._err(404, "失分点不存在")
+                    else:
+                        self._json(it)
             elif path == "/api/essay/questions":
                 self._json({"items": [
                     {"id": q["id"], "exam": q.get("exam", ""),
@@ -1468,6 +1490,24 @@ class _Handler(BaseHTTPRequestHandler):
                 self._essay_grade(b)
             elif path == "/api/essay/self-grade":
                 self._json(self._essay_self_grade(b))
+            elif path == "/api/essay/weak/review":
+                try:
+                    wid = int(b.get("id") or 0)
+                except (TypeError, ValueError):
+                    wid = 0
+                raw_passed = b.get("passed")
+                passed = raw_passed is True or str(raw_passed).strip().lower() in (
+                    "1", "true", "yes")
+                if wid <= 0:
+                    self._err(400, "缺少失分点 id")
+                else:
+                    item = db.review_essay_weak_point(
+                        wid, passed, str(b.get("rewrite") or ""))
+                    if not item:
+                        self._err(404, "失分点不存在")
+                    else:
+                        self._json({"ok": True, "item": item,
+                                    "summary": db.essay_weak_summary()})
             elif path == "/api/ai/ask":
                 self._ai_ask(b)
             elif path == "/api/ai/guide":
@@ -2132,6 +2172,12 @@ class _Handler(BaseHTTPRequestHandler):
                         points_json=json.dumps(parsed["points"], ensure_ascii=False),
                         dims_json=json.dumps(parsed["dims"], ensure_ascii=False),
                         rewrite_json=json.dumps(parsed["rewrite"], ensure_ascii=False))
+                    # 与桌面端同口径：失分点入复习队列；入队失败不影响本次批改返回
+                    try:
+                        db.record_essay_weak_points(
+                            gid, category, parsed.get("points"))
+                    except (sqlite3.Error, ValueError):
+                        pass
                 yield "result", {"data": parsed, "total": total}
                 yield "saved", str(gid)
             elif raw:

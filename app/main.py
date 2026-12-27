@@ -1283,17 +1283,7 @@ def api_wrong_book_restore(b: DocIdIn):
 
 @app.get("/api/review/dashboard")
 def api_review_dashboard():
-    data = db.review_dashboard()
-    # 申论失分点单独挂一块：它不在 documents/review_plan 体系里（见 db.essay_weak_points）。
-    # 查不到就当没有，不能因为一张新表把行测驾驶舱也带崩。
-    try:
-        data["essay_weak"] = {
-            "summary": db.essay_weak_summary(),
-            "items": db.list_essay_weak_points(limit=8),
-        }
-    except Exception:
-        data["essay_weak"] = None
-    return data
+    return db.review_dashboard()
 
 
 @app.get("/api/marks")
@@ -2956,6 +2946,30 @@ def api_essay_weak(category: str = "", due_only: bool = False, limit: int = 100)
         "items": db.list_essay_weak_points(category, due_only, limit),
         "summary": db.essay_weak_summary(),
     }
+
+
+@app.get("/api/essay/weak/{wid}")
+def api_essay_weak_detail(wid: int):
+    """失分点复习详情：题目、原答、关联批改；批改缺失时带可读提示。"""
+    item = db.get_essay_weak_detail(wid)
+    if not item:
+        raise HTTPException(404, "失分点不存在")
+    return item
+
+
+class EssayWeakReviewIn(BaseModel):
+    id: int
+    passed: bool
+    rewrite: str = ""
+
+
+@app.post("/api/essay/weak/review")
+def api_essay_weak_review(b: EssayWeakReviewIn):
+    """提交失分点补写与自评，按结果更新艾宾浩斯排期。"""
+    item = db.review_essay_weak_point(b.id, b.passed, b.rewrite)
+    if not item:
+        raise HTTPException(404, "失分点不存在")
+    return {"ok": True, "item": item, "summary": db.essay_weak_summary()}
 
 
 @app.get("/api/essay/trend")

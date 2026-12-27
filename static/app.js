@@ -491,7 +491,7 @@ function route() {
   else if (name === "review") dispatch(renderReview);
   else if (name === "shizheng") dispatch(renderShizheng);
   else if (name === "essay") dispatch(renderEssay);
-  else if (name === "grade") dispatch(renderGrade);
+  else if (name === "grade") dispatch(() => renderGrade(parts[1] || ""));
   else if (name === "formula") dispatch(renderFormula);
   else if (name === "logic") dispatch(renderLogic);
   else if (name === "wenxian") dispatch(renderWenxian);
@@ -4984,11 +4984,14 @@ async function renderCards() {
 const EBB_STAGES = ["1 天后", "2 天后", "4 天后", "7 天后", "15 天后", "30 天后"];
 
 async function renderReview() {
-  const [res, dueCards, prog, dash] = await Promise.all([
-    api("/api/reviews"), api("/api/due-cards"), api("/api/cards/progress"), api("/api/review/dashboard"),
+  const [res, dueCards, prog, dash, weak] = await Promise.all([
+    api("/api/reviews"), api("/api/due-cards"), api("/api/cards/progress"),
+    api("/api/review/dashboard"),
+    api("/api/essay/weak?due_only=1&limit=50").catch(() => ({ items: [] })),
   ]);
   const items = res.items;
   const dueList = dueCards.items || [];
+  const dueWeak = (weak && weak.items) || [];
   view.innerHTML = `
     <div class="page-head rise">
       <h1 class="page-title">今日复习</h1>
@@ -5023,6 +5026,19 @@ async function renderReview() {
           </a>`).join("")}
       </div>` : `<div class="empty" style="padding:20px">今天没有到期的真题复习——保持节奏，做新题错题都会自动进入复习计划</div>`}
     </div>
+    ${dueWeak.length ? `<div class="panel rise rise-1" id="weakPanel">
+      <div class="review-dashboard-head"><div><h3>申论失分点复习</h3><p>今日到期 ${dueWeak.length} 条 · 回看题目与原答，补写缺失要点后自评，排期自动更新</p></div></div>
+      <div style="margin-top:10px">
+        ${dueWeak.map(it => `<div class="weak-item" data-id="${it.id}" style="padding:8px 0;border-top:1px dashed var(--line)">
+          <div style="display:flex;align-items:center;gap:10px">
+            <b style="flex:1;min-width:0">${esc(it.point_name)}</b>
+            <button class="btn btn-sm weak-open" data-id="${it.id}">补写并自评</button>
+          </div>
+          <div class="muted" style="font-size:calc(12.5px * var(--fs))">${esc(it.reason || "")} · ${esc(it.last_status || "")} · 缺 ${it.miss_count} 次${it.repeat ? " · 反复错" : ""} · 第 ${it.stage} 档</div>
+        </div>`).join("")}
+      </div>
+      <div id="weakReviewBox"></div>
+    </div>` : ""}
     <div class="review-dashboard panel rise rise-2">
       <div class="review-dashboard-head"><div><h3>错题复习驾驶舱</h3><p>先处理重复错误，再补齐未标注错因的题。</p></div><button class="btn btn-sm" id="dashWrong">打开错题本</button></div>
       <div class="review-dashboard-stats">
@@ -5041,7 +5057,7 @@ async function renderReview() {
           <h4 style="margin:0 0 4px">申论失分点 <small class="muted">共 ${s.total} 条 · 今日到期 ${s.due} · 反复错 ${s.repeated}</small></h4>
           ${top.map(it => `<div style="display:flex;align-items:center;gap:10px;padding:6px 0;border-bottom:1px dashed var(--line,#eee)">
             <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(it.point_name)}</span>
-            <small class="muted" style="white-space:nowrap">${esc(it.reason || "")} · 缺 ${it.miss_count} 次${it.repeat ? " · 反复错" : ""}</small>
+            <small class="muted" style="white-space:nowrap">${esc(it.reason || "")} · 缺 ${it.miss_count} 次${it.repeat ? " · 反复错" : ""}${it.last_result ? ` · 上次自评 ${it.last_result === "passed" ? "通过" : "未通过"}` : ""}${it.last_review_at ? ` · 下次 ${new Date(it.due_at * 1000).toLocaleDateString("zh-CN")}` : ""}</small>
           </div>`).join("")}
           <div class="muted" style="margin-top:6px;font-size:calc(12px * var(--fs))">来源：AI 批改的失分点自动入队（按遗忘曲线排期）</div>
         </div>`;
@@ -5059,6 +5075,54 @@ async function renderReview() {
       location.hash = `#/doc/${el.dataset.id}/answer`;
     });
   $("#dashWrong").onclick = () => { location.hash = "#/wrong"; };
+
+  async function openWeak(id) {
+    const box = $("#weakReviewBox");
+    if (!box) return;
+    box.innerHTML = `<div class="empty" style="padding:12px">加载中…</div>`;
+    let d;
+    try { d = await api("/api/essay/weak/" + id); }
+    catch (e) { box.innerHTML = `<div class="empty" style="padding:12px">加载失败：${esc(e.message)}</div>`; return; }
+    if (!document.getElementById("weakReviewBox")) return;
+    const g = d.grade;
+    const pts = (g && g.points) || [];
+    box.innerHTML = `<div class="panel" style="margin-top:12px;border-left:4px solid var(--cinnabar)">
+      <h3 style="margin:0 0 6px">${esc(d.point_name)} <small class="muted" style="font-weight:400">${esc(d.reason || "")} · 缺 ${d.miss_count} 次 · 第 ${d.stage} 档</small></h3>
+      ${g ? `
+        <div style="margin-bottom:8px"><b>题目</b><div class="sz-content">${md(g.question || "")}</div></div>
+        <div style="margin-bottom:8px"><b>原答</b><div class="sz-content">${md(g.answer || "")}</div></div>
+        ${pts.length ? `<div style="margin-bottom:8px"><b>批改要点</b>${pts.map(p => `<div class="muted" style="font-size:calc(12.5px * var(--fs));padding:2px 0">${p.status === "命中" ? "✅" : p.status === "部分命中" ? "◐" : "❌"} ${esc(p.name || "")} · ${esc(p.status || "")}${p.comment ? " · " + esc(p.comment) : ""}</div>`).join("")}</div>` : ""}
+        <div style="margin-bottom:8px"><a class="btn btn-sm" href="#/grade/${g.id}">查看原批改（#${g.id}）</a></div>
+      ` : `<div class="empty" style="padding:10px">${esc(d.grade_hint || "关联的批改记录已不存在，仍可补写并自评。")}</div>`}
+      ${d.last_review_at ? `<div class="muted" style="font-size:calc(12.5px * var(--fs));margin-bottom:6px">上次自评：${d.last_result === "passed" ? "通过" : "未通过"} · 补写：${esc(d.last_rewrite || "（未填写）")}</div>` : ""}
+      <textarea id="weakRewrite" rows="5" placeholder="补写缺失要点：把「${esc(d.point_name)}」写成完整、可落卷的表述" style="width:100%;margin:8px 0">${esc(d.last_rewrite || "")}</textarea>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary" id="weakPass">自评通过（升一档）</button>
+        <button class="btn" id="weakFail">自评未通过（回到第 1 档）</button>
+      </div>
+      <div id="weakMsg" class="muted" style="margin-top:6px"></div>
+    </div>`;
+    const submit = async passed => {
+      const msg = $("#weakMsg");
+      const rewrite = ($("#weakRewrite").value || "").trim();
+      $("#weakPass").disabled = true; $("#weakFail").disabled = true;
+      msg.textContent = "保存中…";
+      try {
+        const r = await api("/api/essay/weak/review", { id: d.id, passed, rewrite });
+        const it = r.item;
+        const days = Math.max(1, Math.round((it.due_at - Date.now() / 1000) / 86400));
+        msg.textContent = `已保存自评：${passed ? "通过" : "未通过"} · 第 ${it.stage} 档 · 下次复习约 ${days} 天后`;
+        const row = document.querySelector(`.weak-item[data-id="${d.id}"] .muted`);
+        if (row) row.textContent = `${it.reason || ""} · 上次自评 ${passed ? "通过" : "未通过"} · 第 ${it.stage} 档 · 下次 ${new Date(it.due_at * 1000).toLocaleDateString("zh-CN")}`;
+      } catch (e) {
+        msg.textContent = "保存失败：" + e.message;
+        $("#weakPass").disabled = false; $("#weakFail").disabled = false;
+      }
+    };
+    $("#weakPass").onclick = () => submit(true);
+    $("#weakFail").onclick = () => submit(false);
+  }
+  $$(".weak-open").forEach(btn => btn.onclick = () => openWeak(+btn.dataset.id));
 }
 
 /* =====================================================
@@ -5565,7 +5629,7 @@ function bindAttachBars(root) {
   });
 }
 
-async function renderGrade() {
+async function renderGrade(gid) {
   const [rub, hist, qs] = await Promise.all([
     api("/api/essay/rubrics"),
     api("/api/essay/history"),
@@ -5695,8 +5759,8 @@ async function renderGrade() {
         <div style="font-size:calc(12.5px * var(--fs));color:var(--ink-3);margin-top:2px">${esc(it.question.slice(0, 50))}…</div>
       </div>`).join("")
       : `<div style="color:var(--ink-3);font-size:calc(13px * var(--fs))">暂无批改记录</div>`);
-    $$(".gh-item").forEach(el => el.onclick = async () => {
-      const d = await api("/api/essay/history/" + el.dataset.id);
+    async function openGradeDetail(id) {
+      const d = await api("/api/essay/history/" + id);
       let struct = null;
       try {
         const pts = JSON.parse(d.points_json || "[]");
@@ -5716,9 +5780,12 @@ async function renderGrade() {
         <div style="font-size:calc(12.5px * var(--fs));color:var(--ink-3);margin-bottom:6px">历史批改 · ${new Date(d.created_at * 1000).toLocaleString("zh-CN")}</div>
         ${inner}</div>`;
       window.scrollTo({ top: $("#gOut").offsetTop - 70, behavior: "smooth" });
-    });
+    }
+    $$(".gh-item").forEach(el => el.onclick = () => openGradeDetail(el.dataset.id));
+    return openGradeDetail;
   }
-  drawHist();
+  const openDetail = drawHist();
+  if (gid) openDetail(gid).catch(() => {});
 
   async function drawTrend() {
     const cat = $("#gTrendCat").value;

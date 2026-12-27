@@ -217,7 +217,20 @@ CREATE TABLE IF NOT EXISTS essay_weak_points (
     stage INTEGER DEFAULT 1,
     due_at REAL DEFAULT 0,
     updated_at REAL,
+    last_rewrite TEXT DEFAULT '',
+    last_result TEXT DEFAULT '',
+    last_review_at REAL DEFAULT 0,
+    review_count INTEGER DEFAULT 0,
     UNIQUE(category, point_name)
+);
+
+-- 已入队的批改记录事件：同一 grade_id 重试不重复累计失分次数。
+CREATE TABLE IF NOT EXISTS essay_weak_events (
+    grade_id INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    point_name TEXT NOT NULL,
+    created_at REAL,
+    PRIMARY KEY(grade_id, point_name)
 );
 
 CREATE TABLE IF NOT EXISTS formula_rounds (
@@ -3287,12 +3300,19 @@ def review_dashboard() -> dict:
         if (r["wrongs"] or 0) >= 2: repeat += 1
         items.append({k: r[k] for k in ("id", "title", "module", "kaodian", "last_selected", "last_at", "tries", "wrongs", "reason")})
     conn.close()
-    return {
+    out = {
         "due": due, "wrong_total": len(items), "repeat": repeat, "untagged": untagged,
         "by_module": sorted(({"name": k, "count": v} for k, v in by_module.items()), key=lambda x: -x["count"]),
         "by_reason": sorted(({"name": k, "count": v} for k, v in by_reason.items()), key=lambda x: -x["count"]),
         "items": items[:30],
     }
+    # 申论失分点单独挂一块：它不在 documents/review_plan 体系里。
+    # 查不到就当没有，不能因为一张新表把行测驾驶舱也带崩。
+    try:
+        out["essay_weak"] = essay_weak_overview()
+    except Exception:
+        out["essay_weak"] = None
+    return out
 
 
 def sequential_paper(module: str = "", kaodian: str = "", n: int = 10) -> list[int]:
@@ -5158,7 +5178,7 @@ def essay_weak_reason(category: str) -> str:
 
 
 def _ensure_essay_weak(conn: sqlite3.Connection) -> None:
-    """老库惰性建表（新库由 SCHEMA 直接建好）。"""
+    """老库惰性建表/补列（新库由 PERSONAL_SCHEMA 直接建好）。"""
     conn.execute(
         """CREATE TABLE IF NOT EXISTS essay_weak_points (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5171,7 +5191,48 @@ def _ensure_essay_weak(conn: sqlite3.Connection) -> None:
             stage INTEGER DEFAULT 1,
             due_at REAL DEFAULT 0,
             updated_at REAL,
+            last_rewrite TEXT DEFAULT '',
+            last_result TEXT DEFAULT '',
+            last_review_at REAL DEFAULT 0,
+            review_count INTEGER DEFAULT 0,
             UNIQUE(category, point_name))""")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS essay_weak_events (
+            grade_id INTEGER NOT NULL,
+            category TEXT NOT NULL,
+            point_name TEXT NOT NULL,
+            created_at REAL,
+            PRIMARY KEY(grade_id, point_name))""")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(essay_weak_points)")}
+    changed = False
+    for col, ddl in (
+        ("last_rewrite", "TEXT DEFAULT ''"),
+        ("last_result", "TEXT DEFAULT ''"),
+        ("last_review_at", "REAL DEFAULT 0"),
+        ("review_count", "INTEGER DEFAULT 0"),
+    ):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE essay_weak_points ADD COLUMN {col} {ddl}")
+            changed = True
+    # 老库升级：事件表为空时把每个薄弱点最近一次批改视为已入队，
+    # 避免 PERSONAL_SCHEMA 先建好空表后重试该批改重复计数。
+    if conn.execute("SELECT COUNT(*) FROM essay_weak_events").fetchone()[0] == 0:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO essay_weak_events"
+            "(grade_id, category, point_name, created_at)"
+            " SELECT last_grade_id, category, point_name, updated_at"
+            " FROM essay_weak_points WHERE last_grade_id > 0")
+        if cur.rowcount:
+            changed = True
+    if changed:
+        conn.commit()
+
+
+def _essay_weak_dict(row) -> dict:
+    d = dict(row)
+    d["reason"] = essay_weak_reason(d.get("category") or "")
+    d["repeat"] = int(d.get("miss_count") or 0) >= ESSAY_WEAK_REPEAT_MIN
+    return d
 
 
 def record_essay_weak_points(gid: int, category: str, points, now: float | None = None) -> list[dict]:
@@ -5180,6 +5241,8 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
     只收「缺失 / 部分命中」两种状态；去重键 `(category, point_name)`，
     同一考点再次失分时 miss_count 累加、档位回到第 1 档（艾宾浩斯从头再来）。
     `source` 记为 `essay_grade:{gid}`，便于从复习项反查原始批改。
+    同一 `grade_id`（含重试、同批改内同名要点）只计一次，由
+    `essay_weak_events(grade_id, point_name)` 保证。
     返回本次写入/更新的行，`repeat=True` 表示已属「反复错」。
     """
     if not points:
@@ -5196,6 +5259,22 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
         name = str(p.get("name") or "").strip()
         status = str(p.get("status") or "").strip()
         if not name or status not in ("缺失", "部分命中"):
+            continue
+        before = conn.total_changes
+        conn.execute(
+            "INSERT OR IGNORE INTO essay_weak_events"
+            "(grade_id, category, point_name, created_at) VALUES(?,?,?,?)",
+            (int(gid), category, name, now))
+        if conn.total_changes == before:
+            # 同一批改记录已处理过该要点：不重复累计，只回读当前状态
+            row = conn.execute(
+                "SELECT * FROM essay_weak_points WHERE category=? AND point_name=?",
+                (category, name)).fetchone()
+            if row:
+                item = _essay_weak_dict(row)
+                item["status"] = item.get("last_status") or status
+                item["deduped"] = True
+                out.append(item)
             continue
         prev = conn.execute(
             "SELECT id, miss_count FROM essay_weak_points"
@@ -5229,6 +5308,7 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
             "source": f"essay_grade:{gid}",
             "stage": 1,
             "due_at": due_at,
+            "deduped": False,
         })
     conn.commit()
     conn.close()
@@ -5241,7 +5321,8 @@ def list_essay_weak_points(category: str = "", due_only: bool = False,
     conn = connect()
     _ensure_essay_weak(conn)
     sql = ("SELECT id, category, point_name, miss_count, last_status,"
-           " last_grade_id, source, stage, due_at, updated_at"
+           " last_grade_id, source, stage, due_at, updated_at,"
+           " last_rewrite, last_result, last_review_at, review_count"
            " FROM essay_weak_points WHERE 1=1")
     args: list = []
     if category:
@@ -5254,13 +5335,85 @@ def list_essay_weak_points(category: str = "", due_only: bool = False,
     args.append(max(1, min(500, int(limit))))
     rows = conn.execute(sql, args).fetchall()
     conn.close()
-    items = []
-    for r in rows:
-        d = dict(r)
-        d["reason"] = essay_weak_reason(d.get("category") or "")
-        d["repeat"] = int(d.get("miss_count") or 0) >= ESSAY_WEAK_REPEAT_MIN
-        items.append(d)
-    return items
+    return [_essay_weak_dict(r) for r in rows]
+
+
+def get_essay_weak_detail(wid: int) -> dict | None:
+    """单个薄弱点详情：含关联批改记录；批改记录缺失时返回可读提示。"""
+    conn = connect()
+    _ensure_essay_weak(conn)
+    row = conn.execute(
+        "SELECT * FROM essay_weak_points WHERE id=?", (int(wid),)).fetchone()
+    if not row:
+        conn.close()
+        return None
+    d = _essay_weak_dict(row)
+    grade = None
+    gid = int(d.get("last_grade_id") or 0)
+    if gid > 0:
+        g = conn.execute(
+            "SELECT id, category, question, answer, total_score, result, score,"
+            " level, points_json, dims_json, rewrite_json, created_at"
+            " FROM essay_grades WHERE id=?", (gid,)).fetchone()
+        if g:
+            grade = dict(g)
+            try:
+                grade["points"] = json.loads(grade.get("points_json") or "[]")
+            except (TypeError, ValueError):
+                grade["points"] = []
+    conn.close()
+    d["grade"] = grade
+    d["grade_missing"] = grade is None
+    if grade is None:
+        d["grade_hint"] = (
+            f"关联的批改记录（#{gid}）已不存在，仍可回看失分点并补写自评。"
+            if gid > 0 else "该失分点未关联批改记录，仍可补写要点并提交自评。")
+    else:
+        d["grade_hint"] = ""
+    return d
+
+
+def review_essay_weak_point(wid: int, passed: bool, rewrite: str = "",
+                            now: float | None = None) -> dict | None:
+    """提交失分点复习自评并更新艾宾浩斯排期。
+
+    通过：档位升一档（封顶 30 天档）；未通过：回到第 1 档（1 天后）。
+    补写内容与自评结果一并持久化，便于再次打开页面查看。
+    """
+    now = time.time() if now is None else float(now)
+    conn = connect()
+    _ensure_essay_weak(conn)
+    row = conn.execute(
+        "SELECT * FROM essay_weak_points WHERE id=?", (int(wid),)).fetchone()
+    if not row:
+        conn.close()
+        return None
+    stage = int(row["stage"] or 1)
+    if passed:
+        stage = min(stage + 1, len(EBBINGHAUS_DAYS))
+    else:
+        stage = 1
+    due_at = now + EBBINGHAUS_DAYS[stage - 1] * 86400.0
+    result = "passed" if passed else "failed"
+    rewrite = (rewrite or "").strip()[:4000]
+    conn.execute(
+        "UPDATE essay_weak_points SET stage=?, due_at=?, last_result=?,"
+        " last_rewrite=?, last_review_at=?,"
+        " review_count=COALESCE(review_count, 0) + 1, updated_at=? WHERE id=?",
+        (stage, due_at, result, rewrite, now, now, int(wid)))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM essay_weak_points WHERE id=?", (int(wid),)).fetchone()
+    conn.close()
+    return _essay_weak_dict(row) if row else None
+
+
+def essay_weak_overview(limit: int = 8) -> dict:
+    """双端共用的失分点复习摘要：概览 + 最近薄弱点列表。"""
+    return {
+        "summary": essay_weak_summary(),
+        "items": list_essay_weak_points(limit=limit),
+    }
 
 
 def essay_weak_summary() -> dict:

@@ -2613,9 +2613,13 @@ async function renderReview() {
 /* 今日复习：到期列表 + 重做 */
 async function drawDue(box, tok) {
   box.innerHTML = `<div class="empty">加载中…</div>`;
-  const [r, dash] = await Promise.all([api("/api/reviews"), api("/api/review/dashboard")]);
+  const [r, dash, weak] = await Promise.all([
+    api("/api/reviews"), api("/api/review/dashboard"),
+    api("/api/essay/weak?due_only=1&limit=50").catch(() => ({ items: [] })),
+  ]);
   if (!live(box, tok, reviewToken)) return;
   const items = r.items || [];
+  const dueWeak = (weak && weak.items) || [];
   box.innerHTML = `
     <div class="card review-dashboard">
       <h3>错题复习驾驶舱</h3>
@@ -2631,11 +2635,21 @@ async function drawDue(box, tok) {
         return `<div style="margin-top:10px;border-top:1px solid var(--line,#eee);padding-top:8px">
           <h4 style="margin:0 0 6px">申论失分点（${s.total} 条 · 今日到期 ${s.due}）</h4>
           ${(ew.items || []).slice(0, 5).map(it =>
-            `<div class="meta">${esc(it.point_name)} · ${esc(it.reason || "")} · 缺 ${it.miss_count} 次${it.repeat ? " · 反复错" : ""}</div>`
+            `<div class="meta">${esc(it.point_name)} · ${esc(it.reason || "")} · 缺 ${it.miss_count} 次${it.repeat ? " · 反复错" : ""}${it.last_result ? ` · 上次自评 ${it.last_result === "passed" ? "通过" : "未通过"}` : ""}${it.last_review_at ? ` · 下次 ${new Date(it.due_at * 1000).toLocaleDateString("zh-CN")}` : ""}</div>`
           ).join("")}
         </div>`;
       })()}
     </div>
+    ${dueWeak.length ? `<div class="card" id="weakPanel">
+      <h3>申论失分点复习</h3>
+      <p class="muted" style="margin-top:-4px">今日到期 ${dueWeak.length} 条 · 回看题目与原答，补写后自评，排期自动更新</p>
+      ${dueWeak.map(it => `<div class="item weak-item" data-id="${it.id}">
+        <b>${esc(it.point_name)}</b>
+        <div class="meta">${esc(it.reason || "")} · ${esc(it.last_status || "")} · 缺 ${it.miss_count} 次${it.repeat ? " · 反复错" : ""} · 第 ${it.stage} 档</div>
+        <div class="row"><button class="btn weak-open" data-id="${it.id}">补写并自评</button></div>
+      </div>`).join("")}
+      <div id="weakBox"></div>
+    </div>` : ""}
     ${items.length ? `<button class="btn btn-primary btn-block" id="rvAll">全部重练（${items.length}）</button>` : `<div class="empty">今日没有到期复习<br>做完新题错题会自动进入复习计划</div>`}
     ${items.map(it => `
       <div class="item">
@@ -2648,6 +2662,59 @@ async function drawDue(box, tok) {
   $("#dashWrong").onclick = () => { location.hash = "#/wrong"; };
   $$(".rv-one").forEach(b => b.onclick = () =>
     runPaper([+b.dataset.id], { title: "复习重做" }));
+
+  async function openWeak(id) {
+    const wbox = $("#weakBox");
+    if (!wbox) return;
+    wbox.innerHTML = `<div class="empty">加载中…</div>`;
+    let d;
+    try { d = await api("/api/essay/weak/" + id); }
+    catch (e) {
+      if (wbox.isConnected) wbox.innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+      return;
+    }
+    if (!wbox.isConnected) return;
+    const g = d.grade, pts = (g && g.points) || [];
+    wbox.innerHTML = `<div class="card" style="margin-top:10px;border-left:3px solid var(--cinnabar)">
+      <h3 style="margin:0 0 6px">${esc(d.point_name)}</h3>
+      <div class="meta">${esc(d.reason || "")} · 缺 ${d.miss_count} 次 · 第 ${d.stage} 档</div>
+      ${g ? `
+        <div style="margin-top:8px"><b>题目</b><div class="md-body">${md(g.question || "")}</div></div>
+        <div style="margin-top:8px"><b>原答</b><div class="md-body">${md(g.answer || "")}</div></div>
+        ${pts.length ? `<div style="margin-top:8px"><b>批改要点</b>${pts.map(p => `<div class="meta">${p.status === "命中" ? "✅" : p.status === "部分命中" ? "◐" : "❌"} ${esc(p.name || "")} · ${esc(p.status || "")}${p.comment ? " · " + esc(p.comment) : ""}</div>`).join("")}</div>` : ""}
+        <div style="margin-top:8px"><a class="btn btn-sm" href="#/grade/${g.id}">查看原批改（#${g.id}）</a></div>
+      ` : `<div class="empty" style="margin-top:8px">${esc(d.grade_hint || "关联的批改记录已不存在，仍可补写并自评。")}</div>`}
+      ${d.last_review_at ? `<div class="meta" style="margin-top:6px">上次自评：${d.last_result === "passed" ? "通过" : "未通过"} · 补写：${esc(d.last_rewrite || "（未填写）")}</div>` : ""}
+      <textarea id="weakRewrite" rows="5" placeholder="补写缺失要点" style="width:100%;margin:8px 0">${esc(d.last_rewrite || "")}</textarea>
+      <div class="row" style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary" id="weakPass">自评通过</button>
+        <button class="btn" id="weakFail">未通过</button>
+      </div>
+      <div id="weakMsg" class="meta" style="margin-top:6px"></div>
+    </div>`;
+    const submit = async passed => {
+      const msg = wbox.querySelector("#weakMsg");
+      const rewrite = (wbox.querySelector("#weakRewrite").value || "").trim();
+      wbox.querySelector("#weakPass").disabled = true;
+      wbox.querySelector("#weakFail").disabled = true;
+      msg.textContent = "保存中…";
+      try {
+        const r = await api("/api/essay/weak/review", { id: d.id, passed, rewrite });
+        const it = r.item;
+        const days = Math.max(1, Math.round((it.due_at - Date.now() / 1000) / 86400));
+        msg.textContent = `已保存：${passed ? "通过" : "未通过"} · 第 ${it.stage} 档 · 下次约 ${days} 天后`;
+        const row = document.querySelector(`.weak-item[data-id="${d.id}"] .meta`);
+        if (row) row.textContent = `${it.reason || ""} · 上次自评 ${passed ? "通过" : "未通过"} · 第 ${it.stage} 档 · 下次 ${new Date(it.due_at * 1000).toLocaleDateString("zh-CN")}`;
+      } catch (e) {
+        msg.textContent = "保存失败：" + e.message;
+        wbox.querySelector("#weakPass").disabled = false;
+        wbox.querySelector("#weakFail").disabled = false;
+      }
+    };
+    wbox.querySelector("#weakPass").onclick = () => submit(true);
+    wbox.querySelector("#weakFail").onclick = () => submit(false);
+  }
+  $$(".weak-open").forEach(b => b.onclick = () => openWeak(+b.dataset.id));
 }
 
 /* 错题本：错因标注 + AI 预归因 + 重做 */
@@ -6044,7 +6111,7 @@ function bindAttachBars(root) {
   });
 }
 
-async function renderGrade() {
+async function renderGrade(gid) {
   const [rub, hist, qs, set] = await Promise.all([
     api("/api/essay/rubrics"),
     api("/api/essay/history"),
@@ -6169,8 +6236,8 @@ async function renderGrade() {
         <span class="muted gh-date">${new Date(it.created_at * 1000).toLocaleString("zh-CN")}</span>
       </div>`).join("")
       : '<p class="muted">暂无批改记录</p>';
-    $$(".gh-item").forEach(el => el.onclick = async () => {
-      const d = await api("/api/essay/history/" + el.dataset.id);
+    async function openGradeDetail(id) {
+      const d = await api("/api/essay/history/" + id);
       let struct = null;
       try {
         const pts = JSON.parse(d.points_json || "[]");
@@ -6186,13 +6253,17 @@ async function renderGrade() {
       const inner = struct
         ? mGradeResultHtml(struct, d.total_score || 0)
         : `<div class="md-body">${md(d.result)}</div>`;
-      $("#gOut").innerHTML = `
+      const out = $("#gOut");
+      if (!out) return;
+      out.innerHTML = `
         <div class="card g-detail">
           <p class="muted">历史批改 · ${new Date(d.created_at * 1000).toLocaleString("zh-CN")}</p>
           ${inner}
         </div>`;
-      window.scrollTo({ top: $("#gOut").offsetTop - 10, behavior: "smooth" });
-    });
+      window.scrollTo({ top: out.offsetTop - 10, behavior: "smooth" });
+    }
+    $$(".gh-item").forEach(el => el.onclick = () => openGradeDetail(el.dataset.id));
+    return openGradeDetail;
   }
   async function drawTrend() {
     const sel = $("#gTrendCat");
@@ -6208,7 +6279,10 @@ async function renderGrade() {
     }
   }
   $("#gTrendCat").onchange = drawTrend;
-  drawProf(); drawHist(); drawTrend();
+  drawProf();
+  const openDetail = drawHist();
+  drawTrend();
+  if (gid) openDetail(gid).catch(() => {});
 
   /* ---- 免 Key 对照自评：参考答案 + 按 rubric 维度勾选评分 ---- */
   function runSelfGrade() {
