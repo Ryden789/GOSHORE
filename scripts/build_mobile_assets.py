@@ -35,11 +35,64 @@ SRC = _CONTENT if os.path.exists(_CONTENT) else _LEGACY
 SETTINGS = os.path.join(BASE_DIR, "data", "settings.json")
 PREP = os.path.join(BASE_DIR, ".tools", "mobile_prep")
 DIST = os.path.join(BASE_DIR, "dist")
-
-with open(SETTINGS, encoding="utf-8") as f:
-    VAULT = json.load(f)["vault_path"]
+SAMPLE_DB = os.path.join(BASE_DIR, "assets", "content-sample.db")
+SAMPLE_IMG_ZIP = os.path.join(BASE_DIR, "assets", "sample_img.zip")
+SAMPLE_IMG_DIR = os.path.join(BASE_DIR, "assets", "sample_img")
 
 IMG_PAT = re.compile(r'/img\?path=([^"\'&\\ ]+)')
+
+
+def _load_vault() -> str:
+    """读取本地完整题库的图片根目录（仅在完整构建 / 热更新时需要）。"""
+    with open(SETTINGS, encoding="utf-8") as f:
+        return json.load(f)["vault_path"]
+
+
+def _arg_value(name: str, default: str = "") -> str:
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return default
+
+
+class _ImgSource:
+    """配图来源：目录或 zip 包，二者都按相对路径定位。"""
+
+    def __init__(self, path: str):
+        if os.path.isdir(path):
+            self.kind = "dir"
+            self._zip = None
+            self._names = set()
+        elif os.path.isfile(path) and zipfile.is_zipfile(path):
+            self.kind = "zip"
+            self._zip = zipfile.ZipFile(path)
+            self._names = set(self._zip.namelist())
+        else:
+            raise RuntimeError("配图输入不存在或不是 zip：%s" % path)
+        self.path = path
+
+    def exists(self, rel: str) -> bool:
+        if self.kind == "dir":
+            return os.path.isfile(os.path.join(self.path, rel.replace("/", os.sep)))
+        return rel in self._names
+
+    def size(self, rel: str) -> int:
+        if self.kind == "dir":
+            return os.path.getsize(os.path.join(self.path, rel.replace("/", os.sep)))
+        return self._zip.getinfo(rel).file_size
+
+    def write_to(self, zf: zipfile.ZipFile, rel: str, arcname: str) -> None:
+        if self.kind == "dir":
+            zf.write(os.path.join(self.path, rel.replace("/", os.sep)), arcname,
+                     compress_type=zipfile.ZIP_STORED)
+        else:
+            zf.writestr(arcname, self._zip.read(rel),
+                        compress_type=zipfile.ZIP_STORED)
+
+    def close(self) -> None:
+        if self._zip is not None:
+            self._zip.close()
 
 
 def _strip_and_vacuum(src: str, dst: str, version: int = 0,
@@ -141,10 +194,11 @@ def pack_update(src: str = SRC, prev_db: str = "", dist: str = DIST,
           % (len(prev_ids), len(new_ids - prev_ids)))
 
     # 3) 增量图片：新库引用 - 上一版引用
+    vault = _load_vault()
     delta = _img_refs(tmp_db) - _img_refs(prev_db)
     found = 0
     for p in delta:
-        if os.path.exists(os.path.join(VAULT, p.replace("/", os.sep))):
+        if os.path.exists(os.path.join(vault, p.replace("/", os.sep))):
             found += 1
     print("增量图片 %d 个（存在 %d 个）" % (len(delta), found))
 
@@ -158,7 +212,7 @@ def pack_update(src: str = SRC, prev_db: str = "", dist: str = DIST,
         zf.write(tmp_db, "goshor.db",
                  compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
         for p in sorted(delta):
-            fp = os.path.join(VAULT, p.replace("/", os.sep))
+            fp = os.path.join(vault, p.replace("/", os.sep))
             if os.path.exists(fp):
                 zf.write(fp, "img/" + p,
                          compress_type=zipfile.ZIP_STORED)
@@ -174,58 +228,71 @@ def pack_update(src: str = SRC, prev_db: str = "", dist: str = DIST,
     return zip_path
 
 
-def build_all(src: str = SRC, assets_dir: str = "") -> None:
+def build_all(src: str = SRC, assets_dir: str = "", img_src: str = "",
+              prep_db: str = "") -> None:
     """完整构建：payload.zip（题库+图片）+ 手机前端 → mobile_assets。
 
     src 可指定示例库（P0-3 公开版只带 240 道示例题），assets_dir 可隔离
-    示例资产，避免覆盖本地完整版产物。
+    示例资产，避免覆盖本地完整版产物；img_src 显式指定配图目录或 zip。
     """
     assets = assets_dir or os.path.join(PREP, "mobile_assets")
     os.makedirs(assets, exist_ok=True)
 
-    # 版本号（默认 1；若此前出过更新包则沿用已记录的版本）
-    ver_f = os.path.join(PREP, "bank_version.json")
+    # 版本号（默认 1；完整构建沿用已记录的更新包版本）
     version = 1
-    if os.path.exists(ver_f):
-        try:
-            with open(ver_f, encoding="utf-8") as f:
-                version = int(json.load(f)["version"])
-        except Exception:
-            pass
+    if not assets_dir:
+        ver_f = os.path.join(PREP, "bank_version.json")
+        if os.path.exists(ver_f):
+            try:
+                with open(ver_f, encoding="utf-8") as f:
+                    version = int(json.load(f)["version"])
+            except Exception:
+                pass
     date = datetime.date.today().isoformat()
 
     # 1) 每次从源库重建：删 FTS + 个人表，VACUUM；手机端共享库只读
-    dst_db = os.path.join(PREP, "goshor.db")
+    if prep_db:
+        dst_db = prep_db
+    elif assets_dir:
+        dst_db = os.path.join(PREP, "sample_prep", "goshor.db")
+    else:
+        dst_db = os.path.join(PREP, "goshor.db")
+    os.makedirs(os.path.dirname(dst_db) or ".", exist_ok=True)
     print("复制数据库…")
     docs = _strip_and_vacuum(src, dst_db, version, date)
     print("共享库: %.1f MB（%d 题，v%d）"
           % (os.path.getsize(dst_db) / 1024 / 1024, docs, version))
 
-    # 2) 收集引用图片（JSON 里 src 以 " 结尾，排除反斜杠）
+    # 2) 收集引用图片（JSON 里 src 以 " 结尾，排除反斜杠），缺图即失败
     paths = _img_refs(src)
+    source = _ImgSource(img_src or _load_vault())
+    try:
+        missing = sorted(p for p in paths if not source.exists(p))
+        total_sz = sum(source.size(p) for p in paths if source.exists(p))
+        print("引用图片 %d 个，存在 %d 个，%.1f MB（来源：%s）"
+              % (len(paths), len(paths) - len(missing),
+                 total_sz / 1024 / 1024, source.path))
+        if missing:
+            print("[x] 缺少 %d 张配图：" % len(missing))
+            for p in missing[:10]:
+                print("   -", p)
+            raise RuntimeError(
+                "配图引用校验失败：缺少 %d 张图（输入 %s）"
+                % (len(missing), source.path))
 
-    found = total_sz = 0
-    for p in paths:
-        fp = os.path.join(VAULT, p.replace("/", os.sep))
-        if os.path.exists(fp):
-            found += 1
-            total_sz += os.path.getsize(fp)
-    print("引用图片 %d 个，存在 %d 个，%.1f MB"
-          % (len(paths), found, total_sz / 1024 / 1024))
-
-    # 3) payload.zip：数据库（DEFLATE 压缩）+ 图片（STORED，图片已压缩）
-    zip_path = os.path.join(assets, "payload.zip")
-    if os.path.exists(zip_path):
-        os.remove(zip_path)
-    print("打包 payload.zip…")
-    with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.write(dst_db, "goshor.db",
-                 compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
-        for p in sorted(paths):
-            fp = os.path.join(VAULT, p.replace("/", os.sep))
-            if os.path.exists(fp):
-                zf.write(fp, "img/" + p, compress_type=zipfile.ZIP_STORED)
-    print("payload.zip: %.1f MB" % (os.path.getsize(zip_path) / 1024 / 1024))
+        # 3) payload.zip：数据库（DEFLATE 压缩）+ 图片（STORED，图片已压缩）
+        zip_path = os.path.join(assets, "payload.zip")
+        if os.path.exists(zip_path):
+            os.remove(zip_path)
+        print("打包 payload.zip…")
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.write(dst_db, "goshor.db",
+                     compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
+            for p in sorted(paths):
+                source.write_to(zf, p, "img/" + p)
+        print("payload.zip: %.1f MB" % (os.path.getsize(zip_path) / 1024 / 1024))
+    finally:
+        source.close()
 
     # 4) 手机前端放入 web 目录
     web_dst = os.path.join(assets, "web")
@@ -256,10 +323,22 @@ def build_all(src: str = SRC, assets_dir: str = "") -> None:
     kb_src = os.path.join(BASE_DIR, "data", "kb.json")
     if os.path.exists(kb_src):
         shutil.copy2(kb_src, os.path.join(web_dst, "kb.json"))
+
+    # 5) 产物校验：缺任一预期文件直接失败，避免 CI 产出空壳
+    expected = [
+        os.path.join(assets, "payload.zip"),
+        os.path.join(web_dst, "m", "index.html"),
+        os.path.join(web_dst, "sw.js"),
+        os.path.join(web_dst, "m", "m.js"),
+    ]
+    missing_out = [p for p in expected if not os.path.isfile(p)]
+    if missing_out:
+        raise RuntimeError("构建产物缺失：%s" % missing_out)
     print("资产目录就绪:", assets)
     for f in sorted(os.listdir(assets)):
         fp = os.path.join(assets, f)
-        print("  %s  %.1f MB" % (f, os.path.getsize(fp) / 1024 / 1024))
+        if os.path.isfile(fp):
+            print("  %s  %.1f MB" % (f, os.path.getsize(fp) / 1024 / 1024))
 
 
 if __name__ == "__main__":
@@ -275,8 +354,27 @@ if __name__ == "__main__":
             sys.exit(1)
     else:
         if "--sample" in sys.argv:
-            sample_src = os.path.join(BASE_DIR, "assets", "content-sample.db")
+            sample_src = SAMPLE_DB
             sample_assets = os.path.join(PREP, "mobile_assets_sample")
-            build_all(sample_src, sample_assets)
+            img = _arg_value("--img-dir") or os.environ.get("GOSHORE_SAMPLE_IMG", "")
+            if not img:
+                if os.path.isfile(SAMPLE_IMG_ZIP):
+                    img = SAMPLE_IMG_ZIP
+                elif os.path.isdir(SAMPLE_IMG_DIR):
+                    img = SAMPLE_IMG_DIR
+            if not img:
+                print("[x] 缺少示例配图输入：assets/sample_img.zip"
+                      "（用 tools/make_sample_images.py 生成，或 --img-dir 指定）")
+                sys.exit(1)
+            try:
+                build_all(sample_src, sample_assets, img_src=img)
+            except RuntimeError as e:
+                print("[x]", e)
+                sys.exit(1)
         else:
-            build_all()
+            img = _arg_value("--img-dir") or os.environ.get("GOSHORE_IMG_DIR", "")
+            try:
+                build_all(img_src=img)
+            except RuntimeError as e:
+                print("[x]", e)
+                sys.exit(1)

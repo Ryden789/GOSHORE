@@ -3,21 +3,38 @@ plugins {
     id 'com.chaquo.python' version '16.1.0'
 }
 
+def repoRoot = rootProject.projectDir.parentFile
+// 所有路径默认相对仓库，可用 -P / 环境变量覆盖；干净检出由 scripts/build_android.py 准备输入。
+def goshoreAssets = project.findProperty("GOSHORE_ASSETS")
+        ?: new File(repoRoot, ".tools/mobile_prep/mobile_assets").absolutePath
+def goshoreBuildPython = project.findProperty("GOSHORE_BUILD_PYTHON")
+        ?: System.getenv("GOSHORE_BUILD_PYTHON")
+        ?: (org.gradle.internal.os.OperatingSystem.current().isWindows() ? "python" : "python3")
+def goshoreWheels = project.findProperty("GOSHORE_WHEELS_DIR")
+        ?: System.getenv("GOSHORE_WHEELS_DIR")
+        ?: new File(repoRoot, "android/wheels").absolutePath
+def goshoreVersionCode = (project.findProperty("GOSHORE_VERSION_CODE") ?: "8").toString().toInteger()
+def goshoreVersionName = (project.findProperty("GOSHORE_VERSION_NAME") ?: "1.7").toString()
+def goshoreKeystore = project.findProperty("GOSHORE_KEYSTORE")
+        ?: System.getenv("GOSHORE_KEYSTORE")
+def goshoreStorePassword = project.findProperty("GOSHORE_KEYSTORE_PASSWORD")
+        ?: System.getenv("GOSHORE_KEYSTORE_PASSWORD")
+def goshoreKeyAlias = project.findProperty("GOSHORE_KEY_ALIAS")
+        ?: System.getenv("GOSHORE_KEY_ALIAS")
+def goshoreKeyPassword = project.findProperty("GOSHORE_KEY_PASSWORD")
+        ?: System.getenv("GOSHORE_KEY_PASSWORD")
+        ?: goshoreStorePassword
+
 android {
     namespace 'com.goshor.app'
     compileSdk 34
-
-    // 公开示例版可用 -PGOSHORE_ASSETS=.../mobile_assets_sample 切换资产；
-    // 不传时仍指向本地完整题库产物，保持开发机行为不变。
-    def goshoreAssets = project.findProperty("GOSHORE_ASSETS")
-            ?: "d:/GOSHORE/.tools/mobile_prep/mobile_assets"
 
     defaultConfig {
         applicationId "com.goshor.app"
         minSdk 24
         targetSdk 34
-        versionCode 8
-        versionName "1.7"
+        versionCode goshoreVersionCode
+        versionName goshoreVersionName
 
         // 公开版只发 arm64；Chaquopy 要求 ndk.abiFilters，且必须与 splits 一致。
         ndk {
@@ -26,10 +43,21 @@ android {
 
         python {
             version "3.13"
-            buildPython "C:/Users/29364/AppData/Local/Programs/Python/Python313/python.exe"
+            buildPython goshoreBuildPython
             pip {
-                install "httpx"
-                options "--no-index", "--find-links", "D:/GOSHORE/.trae/wheels"
+                install "httpx==0.28.1"
+                options "--no-index", "--find-links", goshoreWheels.replace('\\', '/')
+            }
+        }
+    }
+
+    signingConfigs {
+        if (goshoreKeystore) {
+            release {
+                storeFile file(goshoreKeystore)
+                storePassword goshoreStorePassword
+                keyAlias goshoreKeyAlias
+                keyPassword goshoreKeyPassword
             }
         }
     }
@@ -46,8 +74,8 @@ android {
 
     sourceSets {
         main {
-            // goshor_server 自身 + 通过 junction 提供的桌面端 app 包（import app.db）
-            python.srcDirs += ["src/main/python", "d:/GOSHORE/.tools/mobile_py"]
+            // goshor_server 自身 + 由 scripts/build_android.py 准备的 .tools/mobile_py/app
+            python.srcDirs += ["src/main/python", new File(repoRoot, ".tools/mobile_py").absolutePath]
             assets.srcDirs += [goshoreAssets]
         }
     }
@@ -55,6 +83,9 @@ android {
     buildTypes {
         release {
             minifyEnabled false
+            if (goshoreKeystore) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
@@ -63,5 +94,26 @@ android {
 
     dependencies {
         implementation 'androidx.core:core:1.13.1'
+    }
+}
+
+afterEvaluate {
+    def pyDb = new File(repoRoot, ".tools/mobile_py/app/db.py")
+    if (tasks.findByName("preBuild") != null) {
+        tasks.named("preBuild").configure {
+            doFirst {
+                if (!pyDb.exists()) {
+                    throw new GradleException(
+                            "缺少移动端 Python 源码映射 ${pyDb}；先运行 python scripts/build_android.py")
+                }
+                if (!new File(goshoreAssets).isDirectory()) {
+                    throw new GradleException(
+                            "缺少 Android 资产目录 ${goshoreAssets}；先运行 python scripts/build_mobile_assets.py --sample 或 scripts/build_android.py")
+                }
+                if (!new File(goshoreWheels).isDirectory()) {
+                    throw new GradleException("缺少 Python wheels 目录 ${goshoreWheels}")
+                }
+            }
+        }
     }
 }

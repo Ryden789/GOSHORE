@@ -100,26 +100,56 @@ jobs:
         run: python tools/check_license_guard.py
 
   # APK 构建：仅在手动触发时执行。
-  # 说明：本项目 Android 构建依赖本地工具链（Chaquopy + .tools/ 下的 Gradle/SDK/wheels，
-  # 以及 build.gradle 里指向本机的 buildPython 路径），这些均未纳入仓库，
-  # 因此默认不在每次 push 时构建；如需在 CI 构建，请先补齐工具链与 gradlew。
+  # 干净检出即可构建：Gradle Wrapper、示例配图、wheel 依赖与 Python 源码映射
+  # 全部来自仓库或由 scripts/build_android.py 现场准备，不再依赖开发机 .tools。
   build-apk:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
-      - name: Build APK
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: 准备 Android SDK 组件
         run: |
-          cd android
-          if [ -f gradlew ]; then chmod +x gradlew && ./gradlew assembleDebug; else
-            echo "未找到 gradlew 包装器（本地工具链未纳入仓库），跳过构建"; exit 0; fi
-      - name: Upload APK
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || true)"
+          if [ -z "$SDKMGR" ]; then SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"; fi
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0"
+      - name: 构建示例 APK（干净检出，显式输入）
+        run: python scripts/build_android.py --sample --variant debug
+      - name: 校验构建产物与元数据
+        run: |
+          python - <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          apks = sorted(Path("dist").glob("goshor-sample-*-debug.apk"))
+          metas = sorted(Path("dist").glob("goshor-sample-*-debug.build.json"))
+          if not apks or not metas:
+              sys.exit("未找到示例 APK 或 build.json")
+          apk, meta = apks[-1], metas[-1]
+          m = json.loads(meta.read_text(encoding="utf-8"))
+          sha = hashlib.sha256(apk.read_bytes()).hexdigest()
+          if m["apk"]["sha256"] != sha:
+              sys.exit(f"APK 哈希与 build.json 不一致：{sha} != {m['apk']['sha256']}")
+          if not m["apk"]["verified"]:
+              sys.exit("APK 签名校验未通过")
+          print("APK:", apk, apk.stat().st_size, sha)
+          print("build.json:", meta)
+          PY
+      - name: 上传 APK 与构建元数据
         uses: actions/upload-artifact@v5
         with:
-          name: app-debug.apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: warn
+          name: goshor-sample-apk
+          path: |
+            dist/goshor-sample-*-debug.apk
+            dist/goshor-sample-*-debug.build.json
+          if-no-files-found: error

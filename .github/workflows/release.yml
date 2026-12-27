@@ -1,7 +1,7 @@
 name: Release Desktop
 
 # 手动触发：在 GitHub Actions 里点 Run workflow，或本地用 REST 触发。
-# 产物：单文件 exe + 示例题库，作为 Release 附件上传（可重复运行，--clobber 覆盖）。
+# 产物：单文件 exe + 示例题库 + 发布元数据，作为 Release 附件上传（可重复运行，--clobber 覆盖）。
 on:
   workflow_dispatch:
     inputs:
@@ -18,10 +18,21 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
 
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+
+      - name: 校验目标 tag 与提交
+        shell: bash
+        run: |
+          git rev-parse -q --verify "refs/tags/${{ inputs.tag }}^{commit}" >/dev/null || {
+            echo "::error::tag 不存在：${{ inputs.tag }}"; exit 1;
+          }
+          echo "TARGET_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: 安装依赖
         run: |
@@ -46,8 +57,33 @@ jobs:
           # 先复制成 ASCII 名再上传，下载链接才不会变成含义不明的 GOSHORE.exe。
           Copy-Item -LiteralPath "dist/GOSHORE上岸工作台.exe" -Destination "dist/GOSHORE-desktop.exe" -Force
 
+      - name: 记录发布元数据（提交 / 版本 / 哈希 / 签名状态）
+        shell: pwsh
+        run: |
+          $exe = "dist/GOSHORE上岸工作台.exe"
+          $ascii = "dist/GOSHORE-desktop.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $ascii).Hash.ToLower()
+          $ver = (Get-Item $exe).VersionInfo.ProductVersion
+          $meta = [ordered]@{
+            schema      = 1
+            built_at    = (Get-Date).ToString("s")
+            tag         = "${{ inputs.tag }}"
+            commit      = "$env:TARGET_COMMIT"
+            workflow_ref = "${{ github.ref }}"
+            artifact    = "GOSHORE-desktop.exe"
+            size        = (Get-Item $ascii).Length
+            sha256      = $hash
+            version     = $ver
+            signing     = [ordered]@{
+              signed = $false
+              note   = "PyInstaller 桌面产物未做代码签名"
+            }
+          }
+          $meta | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 "dist/release-meta.json"
+          Get-Content "dist/release-meta.json"
+
       - name: 上传 Release 附件
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${{ inputs.tag }}" "dist/GOSHORE-desktop.exe" "assets/content-sample.db" --clobber
+          gh release upload "${{ inputs.tag }}" "dist/GOSHORE-desktop.exe" "assets/content-sample.db" "dist/release-meta.json" --clobber
