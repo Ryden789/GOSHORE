@@ -77,14 +77,14 @@ def _split_sections(body: str) -> list[tuple[int, str, str]]:
 def _rewrite_imgs(text: str, note_dir: str) -> str:
     def repl_html(m: re.Match) -> str:
         prefix, src = m.group(1), m.group(2)
-        if src.startswith("http"):
+        if src.startswith(("http", "/img?path=", "data:")):
             return m.group(0)
         p = posixpath.normpath(posixpath.join(note_dir, src.replace("\\", "/")))
         return f'{prefix}"/img?path={quote(p)}"'
 
     def repl_md(m: re.Match) -> str:
         alt, src = m.group(1), m.group(2)
-        if src.startswith("http"):
+        if src.startswith(("http", "/img?path=", "data:")):
             return m.group(0)
         p = posixpath.normpath(posixpath.join(note_dir, src.replace("\\", "/")))
         return f"![{alt}](/img?path={quote(p)})"

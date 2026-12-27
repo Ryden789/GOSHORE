@@ -3979,25 +3979,43 @@ async function renderImport() {
   const showPreview = res => {
     const el = $("#impPreview");
     st.items = res.items || [];
-    if (!st.items.length) {
+    const rows = res.rows || [];
+    if (!st.items.length && !rows.length) {
       const msg = res.error || "未识别到题目";
       el.innerHTML = `<div class="card"><div class="empty" style="color:var(--cinnabar)">${esc(msg)}</div></div>`;
       return;
     }
+    const s = res.summary || {};
+    const importable = s.import ?? st.items.length;
+    const rowLabel = r => {
+      if (r.action === "skip") return "重复 · 跳过";
+      if (r.action === "block") {
+        const first = (r.issues || [])[0]?.type;
+        return ({ missing_answer: "缺答案 · 阻止", missing_material: "缺材料 · 阻止",
+          missing_image: "缺配图 · 阻止" })[first] || "问题 · 阻止";
+      }
+      return r.cross_paper ? "跨卷复用 · 导入" : "可导入";
+    };
     el.innerHTML = `
       <div class="card">
-        <h3>识别到 ${st.items.length} 题${res.errors && res.errors.length ? `（${res.errors.length} 条被跳过）` : ""}</h3>
+        <h3>识别到 ${res.count ?? st.items.length} 题 · 可导入 ${importable} 题</h3>
+        <div class="muted" style="margin-bottom:8px">
+          跳过重复 ${s.skip_duplicate ?? 0} · 跨卷复用 ${s.cross_paper ?? 0} ·
+          缺答案 ${s.missing_answer ?? 0} · 缺材料 ${s.missing_material ?? 0} · 缺配图 ${s.missing_image ?? 0}
+        </div>
         ${res.error ? `<div class="muted" style="color:var(--amber);border:1px solid var(--amber);border-radius:6px;padding:8px 10px;margin-bottom:8px">${esc(res.error)}</div>` : ""}
-        ${st.items.slice(0, 10).map((it, i) => `
+        ${rows.slice(0, 20).map(r => `
           <div class="imp-item">
-            <b>${it.no || i + 1}.</b> <span>${esc(it.stem.slice(0, 70))}${it.stem.length > 70 ? "…" : ""}</span>
-            <span class="imp-meta">${esc(it.module || "未分类")} · 答案 ${esc(it.answer)}</span>
+            <b>${r.no || r.index}.</b> <span>${esc((r.stem || "").slice(0, 70))}${(r.stem || "").length > 70 ? "…" : ""}</span>
+            <span class="imp-meta">${esc(r.module || "未分类")} · ${esc(rowLabel(r))}</span>
+            ${r.reason ? `<div class="muted" style="margin-top:2px">${esc(r.reason)}</div>` : ""}
           </div>`).join("")}
-        ${st.items.length > 10 ? `<div class="muted">… 其余 ${st.items.length - 10} 题省略预览</div>` : ""}
+        ${rows.length > 20 ? `<div class="muted">… 其余 ${rows.length - 20} 题省略预览</div>` : ""}
         ${res.errors && res.errors.length ? `<div class="muted" style="color:var(--amber)">${res.errors.slice(0, 3).map(esc).join("<br>")}</div>` : ""}
-        <button class="btn btn-primary btn-block" id="impCommit">确认导入 ${st.items.length} 题</button>
+        <button class="btn btn-primary btn-block" id="impCommit" ${importable ? "" : "disabled"}>确认导入 ${importable} 题</button>
       </div>`;
     $("#impCommit").onclick = async () => {
+      if (!importable) return;
       const btn = $("#impCommit");
       btn.disabled = true;
       btn.textContent = "导入中…";
@@ -4010,9 +4028,18 @@ async function renderImport() {
           el.innerHTML = `<div class="card"><div class="empty" style="color:var(--cinnabar)">${esc(r.error)}</div></div>`;
           return;
         }
+        const skipNote = [
+          r.duplicates ? `跳过重复 ${r.duplicates} 题` : "",
+          r.cross_paper ? `跨卷复用 ${r.cross_paper} 题` : "",
+          r.blocked ? `阻止导入 ${r.blocked} 题` : "",
+          r.failed && r.failed.length ? `${r.failed.length} 题失败` : "",
+        ].filter(Boolean).join("，");
+        const skippedHtml = (r.skipped_items || []).slice(0, 5).map(x =>
+          `<div class="muted">· ${esc(x.message || "")}</div>`).join("");
         el.innerHTML = `<div class="card"><div class="empty">
-          ✅ 成功导入 ${r.saved} 题${r.failed && r.failed.length ? `，${r.failed.length} 题失败` : ""}，
+          ✅ 成功导入 ${r.saved} 题${skipNote ? `（${skipNote}）` : ""}，
           题库现有真题 ${r.total} 道。</div>
+          ${skippedHtml ? `<div style="margin-bottom:8px">${skippedHtml}</div>` : ""}
           <a class="btn btn-primary btn-block" href="#/search">去搜题看看</a></div>`;
       } catch (e) {
         btn.disabled = false;
@@ -4025,7 +4052,7 @@ async function renderImport() {
   $("#jsonPreview").onclick = async () => {
     const text = $("#jsonText").value.trim();
     if (!text) return toast("请先粘贴 JSON 或选择文件");
-    showPreview(await api("/api/import/json/preview", { text }));
+    showPreview(await api("/api/import/json/preview", { text, defaults: defaults() }));
   };
   $("#webPreview").onclick = async () => {
     const url = $("#webUrl").value.trim();
@@ -4035,7 +4062,7 @@ async function renderImport() {
     btn.disabled = true;
     btn.textContent = "AI 抽取中（约 10~30 秒）…";
     try {
-      showPreview(await api("/api/import/web/preview", { url, text }));
+      showPreview(await api("/api/import/web/preview", { url, text, defaults: defaults() }));
     } catch (e) {
       // 降级提示：网址抓取失败时引导用户改用「粘贴正文」
       if (url && !text) {

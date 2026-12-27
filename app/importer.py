@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import re
@@ -13,11 +14,12 @@ import socket
 import time
 import unicodedata
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlunparse
 
 import httpx
 
 from . import db, parser
+from . import qid as qidmod
 from .config import load_settings
 
 IMPORT_ROOT = "99-自导入"
@@ -53,7 +55,11 @@ def normalize_item(raw: dict, idx: int = 0) -> tuple[dict | None, str]:
     if len(stem) < 5:
         return None, f"第{idx}题：题干缺失或过短"
 
-    _fields = [("题干", stem), ("解析", str(raw.get("analysis") or raw.get("解析") or ""))]
+    _fields = [
+        ("题干", stem),
+        ("解析", str(raw.get("analysis") or raw.get("解析") or "")),
+        ("材料", str(raw.get("material") or raw.get("材料") or "")),
+    ]
     for o in (raw.get("options") or raw.get("选项") or []):
         if isinstance(o, dict):
             _fields.append((f"选项{o.get('label', '')}", str(o.get("text") or "")))
@@ -83,8 +89,9 @@ def normalize_item(raw: dict, idx: int = 0) -> tuple[dict | None, str]:
     m = re.search(r"[A-F]", answer)
     answer = m.group(0) if m else ""
     labels = {o["label"] for o in options}
-    if answer not in labels:
-        return None, f"第{idx}题：答案 {answer or '（空）'} 不在选项中"
+    if answer and answer not in labels:
+        return None, f"第{idx}题：答案 {answer} 不在选项中"
+    # 空答案保留题目，由 plan_import 标记「缺答案」并阻止导入，预览才能列出问题
 
     module = str(raw.get("module") or raw.get("模块") or "").strip()
     try:
@@ -94,6 +101,7 @@ def normalize_item(raw: dict, idx: int = 0) -> tuple[dict | None, str]:
     return {
         "no": no,
         "stem": stem,
+        "material": str(raw.get("material") or raw.get("材料") or "").strip(),
         "options": options,
         "answer": answer,
         "analysis": str(raw.get("analysis") or raw.get("解析") or "").strip(),
@@ -103,6 +111,309 @@ def normalize_item(raw: dict, idx: int = 0) -> tuple[dict | None, str]:
         "year": str(raw.get("year") or raw.get("年份") or "").strip(),
         "exam": str(raw.get("exam") or raw.get("试卷") or "").strip(),
     }, ""
+
+
+# ---------------- 导入规划：重复/跨卷/缺项检查（预览与提交共用） ----------------
+
+_IMG_SRC_RE = re.compile(r'(<img\b[^>]*\bsrc=["\'])([^"\']+)(["\'])', re.I)
+_MD_IMG_RE = re.compile(r"(!\[[^\]]*\]\()([^)]+)(\))")
+
+
+def _normalize_md_images(text: str) -> str:
+    """把本地相对图片路径统一成 /img?path=，供解析器原样保留。"""
+    if not text:
+        return text
+
+    def _fix(src: str) -> str:
+        s = (src or "").strip()
+        if not s or s.startswith(("http://", "https://", "data:", "/img?path=")):
+            return src
+        return "/img?path=" + quote(s.replace("\\", "/").lstrip("/"))
+
+    def repl_html(m: re.Match) -> str:
+        return m.group(1) + _fix(m.group(2)) + m.group(3)
+
+    def repl_md(m: re.Match) -> str:
+        return m.group(1) + _fix(m.group(2)) + m.group(3)
+
+    return _MD_IMG_RE.sub(repl_md, _IMG_SRC_RE.sub(repl_html, text))
+
+
+def _options_of(obj: dict) -> list:
+    opts = obj.get("options") if isinstance(obj, dict) else None
+    if isinstance(opts, str):
+        try:
+            opts = json.loads(opts)
+        except (TypeError, ValueError):
+            opts = []
+    return opts if isinstance(opts, list) else []
+
+
+def _paper_signature(item: dict, defaults: dict) -> str:
+    """套卷签名：优先 exam；无 exam 时退化为 region|year；都空表示无卷别。"""
+    exam = str(item.get("exam") or defaults.get("exam") or "").strip()
+    if exam:
+        return "exam:" + qidmod.normalize_text(exam)
+    region = str(item.get("region") or defaults.get("region") or "").strip()
+    year = str(item.get("year") or defaults.get("year") or "").strip()
+    if region or year:
+        return "place:" + qidmod.normalize_text(region) + "|" + qidmod.normalize_text(year)
+    return ""
+
+
+def _local_image_path(src: str) -> str:
+    """把图片 src 还原成 vault 内相对路径；外链/data URL 返回空串（不校验）。"""
+    s = unquote(str(src or "").strip())
+    if not s or s.startswith(("http://", "https://", "data:")):
+        return ""
+    if s.startswith("/img?path="):
+        qs = parse_qs(urlparse(s).query)
+        s = unquote((qs.get("path") or [""])[0])
+    s = s.replace("\\", "/").lstrip("/")
+    if not s or ".." in s.split("/"):
+        return ""
+    return s
+
+
+def image_exists(rel: str) -> bool:
+    """默认图片检查：vault 内存在该文件；APK 服务端会替换成 _IMG_DIR 检查。"""
+    try:
+        raw = (load_settings().get("vault_path") or "").strip()
+        if not raw:
+            return False
+        vault = Path(raw).resolve()
+        fp = (vault / rel).resolve()
+        fp.relative_to(vault)
+        return fp.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _iter_image_refs(item: dict) -> list[str]:
+    fields = [str(item.get("stem") or ""), str(item.get("material") or ""),
+              str(item.get("analysis") or "")]
+    for o in item.get("options") or []:
+        if isinstance(o, dict):
+            fields.append(str(o.get("text") or ""))
+    out: list[str] = []
+    for text in fields:
+        out.extend(m.group(1) for m in re.finditer(
+            r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', text, re.I))
+        out.extend(m.group(1) for m in re.finditer(
+            r"!\[[^\]]*\]\(([^)]+)\)", text))
+    return out
+
+
+def _content_key(stem: str, options: list):
+    """同题内容键与指纹：图片路径先归一化，避免相对路径与 /img?path= 判成两题。"""
+    nstem = _normalize_md_images(str(stem or ""))
+    nopts = []
+    for o in options or []:
+        if isinstance(o, dict):
+            d = dict(o)
+            d["text"] = _normalize_md_images(str(o.get("text") or ""))
+            nopts.append(d)
+        else:
+            nopts.append(o)
+    return qidmod.dedupe_key(nstem, nopts), nstem, nopts
+
+
+def _existing_index() -> dict[str, list[dict]]:
+    """读取当前题库（共享 + 私有）的同题索引：内容键 → 已有记录列表。"""
+    index: dict[str, list[dict]] = {}
+    try:
+        conn = db.connect()
+    except Exception:
+        return index
+    try:
+        rows = conn.execute(
+            "SELECT id,qid,path,module,exam,region,year,data"
+            " FROM documents WHERE kind='真题'").fetchall()
+    except Exception:
+        rows = []
+    finally:
+        conn.close()
+    for r in rows:
+        try:
+            d = json.loads(r["data"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        key, _, _ = _content_key(d.get("stem") or "", _options_of(d))
+        if not key:
+            continue
+        sig = _paper_signature(
+            {"exam": r["exam"], "region": r["region"], "year": r["year"]}, {})
+        index.setdefault(key, []).append({
+            "id": r["id"],
+            "qid": r["qid"] or "",
+            "path": r["path"] or "",
+            "exam": r["exam"] or "",
+            "region": r["region"] or "",
+            "year": r["year"] or "",
+            "module": r["module"] or "",
+            "paper_sig": sig,
+        })
+    return index
+
+
+def plan_import(items: list[dict], defaults: dict | None = None, *,
+                existing: dict[str, list[dict]] | None = None,
+                image_checker=None) -> dict:
+    """为一批待导入题生成预览/提交共用的动作计划。
+
+    - 同内容 + 同卷（库内或同批）→ duplicate / skip
+    - 同内容 + 不同卷 → cross_paper / import（用套卷后缀生成独立 qid/path）
+    - 缺答案、资料分析缺材料、本地图片引用不存在 → block
+    """
+    defaults = defaults or {}
+    idx = existing if existing is not None else _existing_index()
+    check_img = image_checker or image_exists
+    rows: list[dict] = []
+    issues: list[dict] = []
+    planned: list[dict] = []
+    summary = {"total": len(items), "import": 0, "skip_duplicate": 0,
+               "block": 0, "cross_paper": 0,
+               "missing_answer": 0, "missing_material": 0, "missing_image": 0}
+    batch_seen: dict[tuple[str, str], dict] = {}
+    batch_by_key: dict[str, list[str]] = {}
+    existing_qids = {e["qid"] for entries in idx.values() for e in entries if e["qid"]}
+    existing_paths = {e["path"] for entries in idx.values() for e in entries if e["path"]}
+
+    for i, item in enumerate(items, 1):
+        stem = str(item.get("stem") or "")
+        opts = _options_of(item)
+        key, norm_stem, norm_opts = _content_key(stem, opts)
+        sig = _paper_signature(item, defaults)
+        module = (item.get("module") if item.get("module") in MODULES
+                  else (defaults.get("module") or "未分类"))
+        exam = str(item.get("exam") or defaults.get("exam") or "").strip()
+        row = {
+            "index": i, "no": item.get("no") or 0, "stem": stem,
+            "module": module, "exam": exam,
+            "region": str(item.get("region") or defaults.get("region") or "").strip(),
+            "year": str(item.get("year") or defaults.get("year") or "").strip(),
+            "answer": item.get("answer") or "",
+            "action": "import", "duplicate": False, "cross_paper": False,
+            "issues": [], "existing_id": None, "existing_qid": "",
+            "existing_exam": "", "qid": "", "path": "", "reason": "",
+        }
+        row_issues: list[dict] = []
+
+        def add_issue(typ: str, action: str, message: str, **extra) -> None:
+            ev = {"index": i, "no": row["no"], "stem": stem, "type": typ,
+                  "action": action, "message": message}
+            ev.update(extra)
+            row_issues.append(ev)
+            issues.append(ev)
+            if typ in ("missing_answer", "missing_material", "missing_image"):
+                summary[typ] += 1
+
+        if not row["answer"]:
+            add_issue("missing_answer", "block", "缺答案：本题未填写正确选项，已阻止导入")
+        if module == "资料分析" and not str(item.get("material") or "").strip():
+            add_issue("missing_material", "block",
+                      "缺材料：资料分析题没有给定材料，已阻止导入")
+        missing_imgs: list[str] = []
+        for src in _iter_image_refs(item):
+            rel = _local_image_path(src)
+            if rel and not check_img(rel):
+                missing_imgs.append(rel)
+        for rel in dict.fromkeys(missing_imgs):
+            add_issue("missing_image", "block",
+                      f"缺配图：{rel} 未找到，已阻止导入", path=rel)
+
+        if any(ev["action"] == "block" for ev in row_issues):
+            row["action"] = "block"
+            summary["block"] += 1
+            row["reason"] = "；".join(ev["message"] for ev in row_issues)
+        else:
+            same = [e for e in idx.get(key, []) if e["paper_sig"] == sig] if key else []
+            cross = [e for e in idx.get(key, []) if e["paper_sig"] != sig] if key else []
+            batch_dupe = batch_seen.get((key, sig)) if key else None
+            batch_cross = [s for s in batch_by_key.get(key, []) if s != sig] if key else []
+            if batch_dupe:
+                row["duplicate"] = True
+                row["action"] = "skip"
+                row["existing_id"] = batch_dupe.get("id")
+                row["existing_qid"] = batch_dupe.get("qid") or ""
+                row["existing_exam"] = batch_dupe.get("exam") or ""
+                msg = (f"重复导入：与同批第 {batch_dupe['index']} 题内容相同且同卷，"
+                       "将跳过")
+                ev = {"index": i, "no": row["no"], "stem": stem, "type": "duplicate",
+                      "action": "skip", "message": msg,
+                      "existing_id": row["existing_id"],
+                      "existing_qid": row["existing_qid"]}
+                row_issues.append(ev)
+                issues.append(ev)
+                summary["skip_duplicate"] += 1
+                row["reason"] = msg
+            elif same:
+                ex = same[0]
+                row["duplicate"] = True
+                row["action"] = "skip"
+                row["existing_id"] = ex["id"]
+                row["existing_qid"] = ex["qid"]
+                row["existing_exam"] = ex["exam"]
+                msg = (f"重复导入：题库已有同题（{ex['exam'] or '未标注试卷'}，"
+                       f"qid {ex['qid'] or '-'}），将跳过并保留原题与学习记录")
+                ev = {"index": i, "no": row["no"], "stem": stem, "type": "duplicate",
+                      "action": "skip", "message": msg,
+                      "existing_id": ex["id"], "existing_qid": ex["qid"],
+                      "existing_exam": ex["exam"]}
+                row_issues.append(ev)
+                issues.append(ev)
+                summary["skip_duplicate"] += 1
+                row["reason"] = msg
+            else:
+                is_cross = bool(cross or batch_cross)
+                row["cross_paper"] = is_cross
+                if is_cross:
+                    summary["cross_paper"] += 1
+                    ex_exam = (cross[0]["exam"] if cross
+                               else (batch_cross[0] if batch_cross else "")) or "其他试卷"
+                    msg = (f"跨卷复用：同题已存在于「{ex_exam}」，本次按"
+                           f"「{exam or '当前试卷'}」保留套卷归属与题序另行入库")
+                    ev = {"index": i, "no": row["no"], "stem": stem,
+                          "type": "cross_paper", "action": "import", "message": msg}
+                    row_issues.append(ev)
+                    issues.append(ev)
+                    row["reason"] = msg
+                base_fp = (qidmod.content_fingerprint(norm_stem, norm_opts)
+                           or f"imp-{int(time.time())}-{i}")
+                qid = base_fp
+                if is_cross:
+                    tag = hashlib.sha1((sig or "default").encode("utf-8")).hexdigest()[:8]
+                    qid = f"{base_fp}-{tag}"
+                rel = f"{IMPORT_ROOT}/{module}/{qid}.md"
+                if qid in existing_qids or rel in existing_paths:
+                    tag = hashlib.sha1((key + "|" + sig).encode("utf-8")).hexdigest()[:8]
+                    qid = f"{base_fp}-{tag}"
+                    rel = f"{IMPORT_ROOT}/{module}/{qid}.md"
+                row["qid"] = qid
+                row["path"] = rel
+                summary["import"] += 1
+                planned.append({"index": i, "item": item, "qid": qid, "rel": rel,
+                                "module": module, "cross_paper": is_cross})
+                existing_qids.add(qid)
+                existing_paths.add(rel)
+                if key:
+                    batch_seen[(key, sig)] = {"index": i, "id": None, "qid": qid,
+                                              "exam": exam}
+                    batch_by_key.setdefault(key, []).append(sig)
+        row["issues"] = row_issues
+        rows.append(row)
+
+    return {"rows": rows, "issues": issues, "planned": planned, "summary": summary}
+
+
+def preview_import(items: list[dict], defaults: dict | None = None, *,
+                   existing: dict[str, list[dict]] | None = None,
+                   image_checker=None) -> dict:
+    """导入预览：返回解析题、逐条动作、问题清单与汇总（不入库）。"""
+    plan = plan_import(items, defaults, existing=existing,
+                       image_checker=image_checker)
+    return {"items": items, "rows": plan["rows"], "issues": plan["issues"],
+            "summary": plan["summary"], "count": len(items)}
 
 
 def _split_top_level_objects(text: str) -> list[str]:
@@ -181,25 +492,30 @@ def to_markdown(item: dict, qid: str, defaults: dict) -> str:
     exam = item.get("exam") or defaults.get("exam", "")
     kaodian = item.get("kaodian") or defaults.get("kaodian", "")
     title = re.sub(r"\s+", "", item["stem"])[:24]
+    stem = _normalize_md_images(item["stem"])
+    material = _normalize_md_images(item.get("material") or "")
     opts = "\n".join(
-        f"- {o['label']}. {o['text']}{' ✅' if o['label'] == item['answer'] else ''}"
+        f"- {o['label']}. {_normalize_md_images(o['text'])}"
+        f"{' ✅' if o['label'] == item['answer'] else ''}"
         for o in item["options"]
     )
-    analysis = item["analysis"] or "（暂无解析）"
+    analysis = _normalize_md_images(item["analysis"] or "") or "（暂无解析）"
+    material_block = f"## 给定材料\n{material}\n\n" if material else ""
     return f"""---
 类型: 真题
 qid: {qid}
 地区: {region}
 年份: "{year}"
 试卷: {exam}
+题号: {item.get('no') or 0}
 考点: {kaodian}
 tags: [自导入]
 ---
 
 # {title}
 
-## 题干
-{item['stem']}
+{material_block}## 题干
+{stem}
 
 ## 选项
 {opts}
@@ -228,12 +544,13 @@ def _vault_or_error(s: dict) -> tuple[Path | None, dict | None]:
 
 
 def commit_items(items: list[dict], defaults: dict) -> dict:
-    """写 md 文件到 vault 并直接 upsert 进库（保留原有题库，纯增量）。"""
+    """写 md 文件到 vault 并直接 upsert 进库（重复跳过、跨卷保留归属）。"""
     s = load_settings()
     vault, err = _vault_or_error(s)
     if err:
         return err
 
+    plan = plan_import(items, defaults)
     conn = db.connect()
     db.init_db(conn)
     # split 模式下 documents / docs_fts 是只读 TEMP VIEW（题库在 content.db），
@@ -241,11 +558,9 @@ def commit_items(items: list[dict], defaults: dict) -> dict:
     # content_writer()。legacy 单库模式仍然直接写 conn。
     wconn = db.content_writer() if db.split_enabled() else conn
     saved, failed = 0, []
-    batch = time.strftime("%Y%m%d%H%M%S")
-    for i, item in enumerate(items, 1):
-        module = item["module"] if item["module"] in MODULES else (defaults.get("module") or "未分类")
-        qid = f"imp-{batch}-{i:03d}"
-        rel = f"{IMPORT_ROOT}/{module}/{qid}.md"
+    for prow in plan["planned"]:
+        item = prow["item"]
+        qid, rel = prow["qid"], prow["rel"]
         text = to_markdown(item, qid, defaults)
         try:
             fp = vault / rel
@@ -255,13 +570,28 @@ def commit_items(items: list[dict], defaults: dict) -> dict:
             db._upsert(wconn, p, fp.stat().st_mtime)
             saved += 1
         except Exception as e:
-            failed.append(f"第{i}题入库失败：{e}")
+            failed.append(f"第{prow['index']}题入库失败：{e}")
     wconn.commit()
     if wconn is not conn:
         wconn.close()
     conn.commit()
     conn.close()
-    return {"ok": True, "saved": saved, "failed": failed, "total": db.facets().get("counts", {}).get("真题", 0)}
+    summary = plan["summary"]
+    skipped_items = [
+        {k: ev.get(k) for k in (
+            "index", "no", "stem", "type", "action", "message",
+            "existing_id", "existing_qid", "existing_exam")}
+        for ev in plan["issues"] if ev["action"] in ("skip", "block")
+    ]
+    return {
+        "ok": True, "saved": saved, "failed": failed,
+        "duplicates": summary["skip_duplicate"],
+        "blocked": summary["block"],
+        "cross_paper": summary["cross_paper"],
+        "skipped_items": skipped_items,
+        "summary": summary,
+        "total": db.facets().get("counts", {}).get("真题", 0),
+    }
 
 
 # ---------------- 文件格式解析（PDF / Word / Excel） ----------------

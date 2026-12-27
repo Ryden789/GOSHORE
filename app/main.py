@@ -822,27 +822,45 @@ _IMG_SUFFIXES = frozenset({
 @app.get("/img")
 def api_img(path: str):
     import urllib.parse
+    import zipfile
     path = urllib.parse.unquote(path)
-    # 未配置 vault 时必须直接拒绝：Path("") == Path(".")，而 Path("").exists()
-    # 恒为 True，越界校验会退化成「不许出当前工作目录」，等于把整个程序目录
-    # （含 data/settings.json、data/goshor.db）暴露给局域网任意设备。
+    # 只代理图片：vault 里还可能躺着 md 原文与备份，不该经此接口外泄。
+    if Path(path).suffix.lower() not in _IMG_SUFFIXES:
+        raise HTTPException(403)
+    if ".." in path.replace("\\", "/").split("/"):
+        raise HTTPException(403)
     raw = (load_settings().get("vault_path") or "").strip()
+    if raw:
+        vault = Path(raw).resolve()
+        if vault.is_dir():
+            fp = (vault / path).resolve()
+            try:
+                fp.relative_to(vault)
+            except ValueError:
+                raise HTTPException(403)
+            if fp.is_file():
+                return FileResponse(fp)
+    # 未配置 vault 或 vault 里没有时，回退读取随包示例配图压缩包：
+    # 干净安装的桌面版也能打开示例库里的图片题，且不向用户目录解压。
+    member = path.replace("\\", "/").lstrip("/")
+    if member and ".." not in member.split("/"):
+        try:
+            if db.SAMPLE_IMG_ZIP_PATH.is_file():
+                with zipfile.ZipFile(db.SAMPLE_IMG_ZIP_PATH) as zf:
+                    try:
+                        data = zf.read(member)
+                    except KeyError:
+                        data = None
+                if data is not None:
+                    media = mimetypes.guess_type(member)[0] or "application/octet-stream"
+                    return Response(content=data, media_type=media)
+        except (OSError, zipfile.BadZipFile):
+            log.warning("读取示例配图失败：%s", path)
     if not raw:
         raise HTTPException(404, "尚未设置题库源目录")
-    vault = Path(raw).resolve()
-    if not vault.is_dir():
+    if not Path(raw).resolve().is_dir():
         raise HTTPException(404, "题库源目录不存在")
-    fp = (vault / path).resolve()
-    try:
-        fp.relative_to(vault)
-    except ValueError:
-        raise HTTPException(403)
-    # 只代理图片：vault 里还可能躺着 md 原文与备份，不该经此接口外泄。
-    if fp.suffix.lower() not in _IMG_SUFFIXES:
-        raise HTTPException(403)
-    if not fp.is_file():
-        raise HTTPException(404)
-    return FileResponse(fp)
+    raise HTTPException(404)
 
 
 # ---------------- 安卓安装包下载 ----------------
@@ -1672,12 +1690,15 @@ class ImportJsonIn(BaseModel):
 def api_import_json_preview(b: ImportJsonIn):
     """解析自有题库 JSON，返回预览（不入库）。"""
     items, errors = importer.parse_json_bank(b.text)
-    return {"items": items, "errors": errors, "count": len(items)}
+    out = importer.preview_import(items, b.defaults)
+    out["errors"] = errors
+    return out
 
 
 class ImportUrlIn(BaseModel):
     url: str = ""
     text: str = ""
+    defaults: dict = {}
 
 
 @app.post("/api/import/web/preview")
@@ -1695,12 +1716,15 @@ async def api_import_web_preview(b: ImportUrlIn):
     if not text:
         return {"items": [], "error": "内容为空"}
     items, err = await importer.ai_extract_questions(text)
-    return {"items": items, "error": err, "count": len(items)}
+    out = importer.preview_import(items, b.defaults)
+    out["error"] = err
+    return out
 
 
 class ImportFileIn(BaseModel):
     name: str
     data_b64: str
+    defaults: dict = {}
 
 
 @app.post("/api/import/file/preview")
@@ -1732,7 +1756,9 @@ async def api_import_file_preview(b: ImportFileIn):
     # JSON 文件直接解析，不走 AI
     if ext == "json":
         items, errors = importer.parse_json_bank(text)
-        return {"items": items, "errors": errors, "count": len(items)}
+        out = importer.preview_import(items, b.defaults)
+        out["errors"] = errors
+        return out
     fig_items, attach = [], {}
     if ext == "pdf":
         from .pdf_visual import build_figure_items
@@ -1745,7 +1771,9 @@ async def api_import_file_preview(b: ImportFileIn):
         tags = attach.get(it.get("no"))
         if tags and "<img" not in it["stem"]:
             it["stem"] += "\n" + "\n".join(tags)
-    return {"items": items, "error": err, "count": len(items)}
+    out = importer.preview_import(items, b.defaults)
+    out["error"] = err
+    return out
 
 
 class ImportCommitIn(BaseModel):
@@ -1770,7 +1798,8 @@ def api_import_commit(b: ImportCommitIn):
     if not items:
         return {"ok": False, "error": "全部题目校验失败：" + "；".join(errors[:3])}
     result = importer.commit_items(items, b.defaults)
-    result["skipped"] = errors
+    result["skipped"] = errors + [
+        ev.get("message", "") for ev in result.get("skipped_items", [])]
     return result
 
 

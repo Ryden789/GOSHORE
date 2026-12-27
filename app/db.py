@@ -24,6 +24,8 @@ log = get_logger(__name__)
 # 全新安装时用它垫底，避免开箱是「题库 0 道」的空壳；用户导入自己的题库后
 # 是往同一个 content.db 里追加，不影响已有数据。
 SAMPLE_DB_PATH = BUNDLE_DIR / "assets" / "content-sample.db"
+# 示例题库配图（只读 zip，按需读取，不解压到用户目录）。
+SAMPLE_IMG_ZIP_PATH = BUNDLE_DIR / "assets" / "sample_img.zip"
 
 # ============ Schema 拆分 ============
 # 共享内容表（所有账号只读共享：题库、全文索引、时政库）
@@ -4380,39 +4382,35 @@ _MOBILE_MODULES = ["常识判断", "言语理解", "数量关系", "判断推理
 
 
 def mobile_commit_items(items: list[dict], defaults: dict) -> dict:
-    """手机端导入：规范化题目直接写入当前账号 my_documents（无 vault md 环节）。
+    """手机端导入：规范化题目写入当前账号 my_documents（无 vault md 环节）。
 
-    items 为已经过 importer.normalize_item 校验的题目。
-
-    **qid 用内容指纹，不用「批次号 + 自增 id」**（v14 改造）：旧规则下同一道题
-    二次导入会得到新 qid，复习进度无法继承 —— 这是「题库扩充」场景里最容易
-    被忽略的漏洞。指纹相同即同一道题，落库走 `ON CONFLICT(path) DO UPDATE`，
-    沿用原来的 id 与全部个人数据，只在返回里计一个 `duplicates`。
+    与桌面端共用 `importer.plan_import`：重复导入（同题同卷）跳过并保留原行与
+    学习记录；跨卷复用生成带套卷后缀的独立 qid/path；缺答案/缺材料/缺配图阻止导入。
     """
+    from . import importer as _importer  # 延迟导入，避免 db ↔ importer 循环依赖
+
+    plan = _importer.plan_import(items, defaults or {})
     conn = connect()
     row = conn.execute(
         "SELECT COALESCE(MAX(id),0) m FROM my_documents").fetchone()
     next_id = max(int(row["m"]), MOBILE_MYDOC_ID_BASE)
     batch = time.strftime("%Y%m%d%H%M%S")
     now = time.time()
-    # 先取一次已有路径：用来区分「新增」与「重复导入」，避免每题一次查询
-    existing_paths = {r["path"] for r in conn.execute("SELECT path FROM my_documents")}
-    saved, duplicated, failed = 0, 0, []
-    for i, item in enumerate(items, 1):
-        new_id = next_id + i
-        module = (item["module"] if item["module"] in _MOBILE_MODULES
-                  else defaults.get("module")) or "未分类"
-        # 指纹算不出来（无题干）时退回旧规则，至少保证 path 唯一
-        qid = (qidmod.content_fingerprint(item.get("stem", ""),
-                                          item.get("options") or [])
-               or f"imp-{batch}-{new_id}")
-        rel = f"99-自导入/{module}/{qid}.md"
+    saved, failed = 0, []
+    for j, prow in enumerate(plan["planned"], 1):
+        item = prow["item"]
+        new_id = next_id + j
+        qid = prow["qid"] or f"imp-{batch}-{new_id}"
+        rel = prow["rel"]
+        module = prow["module"]
         region = item.get("region") or defaults.get("region", "")
         year = item.get("year") or defaults.get("year", "")
         exam = item.get("exam") or defaults.get("exam", "")
         try:
             dataobj = {
                 "stem": item["stem"],
+                "material": item.get("material", ""),
+                "no": item.get("no") or 0,
                 "options": [{
                     "label": o["label"], "text": o["text"],
                     "correct": o["label"] == item["answer"],
@@ -4444,23 +4442,28 @@ def mobile_commit_items(items: list[dict], defaults: dict) -> dict:
                  data, search_text, ""),
             )
             saved += 1
-            if rel in existing_paths:
-                duplicated += 1
-            else:
-                existing_paths.add(rel)
         except Exception as e:
-            failed.append(f"第{i}题入库失败：{e}")
+            failed.append(f"第{prow['index']}题入库失败：{e}")
     conn.commit()
-    # 本连接的 `documents` 视图是在 connect() 时按「my_documents 是否为空」定型的
-    # （空 → 不带 UNION ALL，可被完全展平，见 `_create_shared_views`），本次刚插入的
-    # 私有题不在视图里。视图里的存量 + 本次**新增**条数才是插入后的真实总数 ——
-    # 重复导入走的是 upsert，行数没变，必须减掉 `duplicated`，否则每导一次就虚增。
+    # 本连接的 `documents` 视图是在 connect() 时定型的，本次刚插入的私有题
+    # 不在视图里；视图存量 + 本次新增数才是插入后的真实总数。
     total = conn.execute(
         "SELECT COUNT(*) c FROM documents WHERE kind='真题'").fetchone()["c"] \
-        + saved - duplicated
+        + saved
     conn.close()
-    return {"ok": True, "saved": saved, "duplicates": duplicated,
-            "failed": failed, "total": total}
+    summary = plan["summary"]
+    skipped_items = [
+        {k: ev.get(k) for k in (
+            "index", "no", "stem", "type", "action", "message",
+            "existing_id", "existing_qid", "existing_exam")}
+        for ev in plan["issues"] if ev["action"] in ("skip", "block")
+    ]
+    return {"ok": True, "saved": saved,
+            "duplicates": summary["skip_duplicate"],
+            "blocked": summary["block"],
+            "cross_paper": summary["cross_paper"],
+            "failed": failed, "total": total,
+            "skipped_items": skipped_items, "summary": summary}
 
 
 def list_my_documents() -> list[dict]:

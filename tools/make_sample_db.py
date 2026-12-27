@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 import sys
 import time
@@ -39,6 +40,68 @@ DEFAULT_MATERIAL = 40
 def _rows(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
     return conn.execute(sql, args).fetchall()
+
+
+def sanitize_doc_data(qid: str, data_text: str) -> str | None:
+    """清理示例库中从旧导入遗留的占位内容；不改题量、题号与图片引用。"""
+    try:
+        data = json.loads(data_text or "{}")
+    except (TypeError, ValueError):
+        return None
+    before = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    opts = data.get("options")
+    if not isinstance(opts, list):
+        return None
+    sections = data.get("sections") if isinstance(data.get("sections"), dict) else None
+
+    def set_opt(label: str, text: str) -> None:
+        for o in opts:
+            if isinstance(o, dict) and str(o.get("label") or "").upper() == label:
+                o["text"] = text
+        if sections is not None:
+            lines = str(sections.get("选项") or "").splitlines()
+            for i, line in enumerate(lines):
+                if line.strip().startswith(f"- {label}."):
+                    mark = " ✅" if "✅" in line else ""
+                    lines[i] = f"- {label}. {text}{mark}"
+            sections["选项"] = "\n".join(lines)
+
+    if qid == "imp-20260926103043-028":
+        for o in opts:
+            if isinstance(o, dict) and "［图］" in str(o.get("text") or ""):
+                set_opt(str(o.get("label") or "").upper(),
+                        str(o["text"]).replace("［图］", "→"))
+        if sections is not None:
+            sections["选项"] = str(sections.get("选项") or "").replace("［图］", "→")
+    elif qid == "imp-20260926105511-007":
+        set_opt("B", "血液中H⁺浓度增加时，血液中水电离出的氢氧根离子会增多")
+        set_opt("C", "适当降低水温增大CaCO₃的溶解度可维持冷却水管道中的盐类平衡")
+    elif qid == "imp-20260926103026-015":
+        set_opt("C", "爱因斯坦的肖像照片")
+    elif qid == "imp-20260926103217-037":
+        data["options"] = [
+            {"label": "A", "text": "1/7", "correct": False},
+            {"label": "B", "text": "2/7", "correct": False},
+            {"label": "C", "text": "3/7", "correct": True},
+            {"label": "D", "text": "4/7", "correct": False},
+        ]
+        data["official"] = (
+            "答案：C\n\n从本周巡查的 6 个门店中选 5 个，再从其余 2 个门店中选 1 个，"
+            "共 C(6,5)×C(2,1)=12 种；总情况 C(8,6)=28 种，概率 12/28=3/7。"
+        )
+        if sections is not None:
+            sections["选项"] = "- A. 1/7\n- B. 2/7\n- C. 3/7 ✅\n- D. 4/7"
+            sections["官方解析"] = data["official"]
+    if qid in (
+        "imp-20260926103043-028", "imp-20260926105511-007",
+        "imp-20260926103026-015", "imp-20260926103217-037",
+    ) and isinstance(data.get("options_raw"), str):
+        data["options_raw"] = "\n".join(
+            f"- {o['label']}. {o['text']}" for o in opts if isinstance(o, dict))
+    after = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    if after == before:
+        return None
+    return json.dumps(data, ensure_ascii=False)
 
 
 def build(src: Path, out: Path, per_module: int, kaodian: int, material: int) -> dict:
@@ -108,9 +171,14 @@ def build(src: Path, out: Path, per_module: int, kaodian: int, material: int) ->
         placeholders = ",".join("?" * len(cols))
         collist = ",".join(cols)
         for r in docs.values():
+            vals = {c: r[c] for c in cols}
+            if r["kind"] == "真题":
+                fixed = sanitize_doc_data(r["qid"], vals.get("data") or "")
+                if fixed is not None:
+                    vals["data"] = fixed
             conn.execute(
                 f"INSERT INTO documents({collist}) VALUES({placeholders})",
-                tuple(r[c] for c in cols),
+                tuple(vals[c] for c in cols),
             )
             conn.execute(
                 "INSERT INTO docs_fts(rowid,title,content) VALUES (?,?,?)",

@@ -86,4 +86,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${{ inputs.tag }}" "dist/GOSHORE-desktop.exe" "assets/content-sample.db" "dist/release-meta.json" --clobber
+          gh release upload "${{ inputs.tag }}" "dist/GOSHORE-desktop.exe" "assets/content-sample.db" "assets/sample_img.zip" "dist/release-meta.json" --clobber

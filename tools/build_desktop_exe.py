@@ -127,6 +127,12 @@ def build(keep: bool = False) -> int:
     else:
         print("[!] 未找到 assets/content-sample.db，本次打包不含示例题库")
         print("    生成：python tools/make_sample_db.py")
+    sample_img = ROOT / "assets" / "sample_img.zip"
+    if sample_img.exists():
+        cmd += ["--add-data", f"{sample_img}{';'}assets"]
+        print(f"[i] 内置示例配图：{sample_img.name}（{sample_img.stat().st_size / 1024 / 1024:.1f} MB）")
+    else:
+        print("[!] 未找到 assets/sample_img.zip，本次打包不含示例配图")
     for m in HIDDEN_IMPORTS:
         cmd += ["--hidden-import", m]
     for m in EXCLUDES:

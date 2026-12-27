@@ -106,6 +106,21 @@ ai.load_settings = _mobile_load_settings
 importer.load_settings = _mobile_load_settings
 
 
+def _mobile_image_exists(rel: str) -> bool:
+    try:
+        if not _IMG_DIR:
+            return False
+        root = _IMG_DIR.resolve()
+        fp = (root / rel).resolve()
+        fp.relative_to(root)
+        return fp.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+importer.image_exists = _mobile_image_exists
+
+
 def _mobile_save_settings(patch: dict) -> None:
     """按身份合并写入手机端设置（原子替换）。"""
     uid = accounts.get_session()
@@ -1566,8 +1581,9 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(_run_async(self._doubt_recheck(qid)))
             elif path == "/api/import/json/preview":
                 items, errors = importer.parse_json_bank(b.get("text", ""))
-                self._json({"items": items, "errors": errors,
-                            "count": len(items)})
+                out = importer.preview_import(items, b.get("defaults") or {})
+                out["errors"] = errors
+                self._json(out)
             elif path == "/api/import/web/preview":
                 self._json(_run_async(self._import_web_preview(b)))
             elif path == "/api/import/commit":
@@ -1593,7 +1609,9 @@ class _Handler(BaseHTTPRequestHandler):
                         with _lock:
                             r = db.mobile_commit_items(
                                 items, b.get("defaults") or {})
-                        r["skipped"] = errors
+                        r["skipped"] = errors + [
+                            ev.get("message", "")
+                            for ev in r.get("skipped_items", [])]
                         self._json(r)
             elif path == "/api/settings":
                 patch = {}
@@ -1782,7 +1800,9 @@ class _Handler(BaseHTTPRequestHandler):
         if not text:
             return {"items": [], "error": "内容为空"}
         items, err = await importer.ai_extract_questions(text)
-        return {"items": items, "error": err, "count": len(items)}
+        out = importer.preview_import(items, b.get("defaults") or {})
+        out["error"] = err
+        return out
 
     # ---- 词语填空：AI 生成（协程，与桌面规则一致） ----
 
