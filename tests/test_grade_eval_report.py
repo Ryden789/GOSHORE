@@ -19,6 +19,16 @@ def test_parse_human_points():
     assert eg.parse_human_points("") == []
 
 
+def test_cases_have_required_fields():
+    assert set(eg.CASES) == {"default", "gx", "fj"}
+    for name in eg.CASES:
+        c = eg.get_case(name)
+        assert c["question"] and c["material"] and c["answer"]
+        assert c["category"] in ("sl_guina", "sl_fenxi", "sl_yingyongwen", "sl_dazuowen")
+        assert c["human_score"] > 0 and c["human_points"]
+    assert eg.get_case("default")["question"] == eg.QUESTION
+
+
 def test_point_matches_contains_and_overlap():
     assert eg.point_matches("延伸产业链", "延伸产业链")
     assert eg.point_matches("一、延伸产业链", "延伸产业链")

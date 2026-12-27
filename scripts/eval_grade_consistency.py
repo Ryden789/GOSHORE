@@ -65,6 +65,66 @@ ANSWER = (
     "统一包装与标准。"
 )
 
+# 固定评测用例：default 为 P2 基线；gx/fj 为独立复测题（不同试卷、不同材料与作答）
+CASES = {
+    "default": {
+        "question": QUESTION,
+        "material": MATERIAL,
+        "answer": ANSWER,
+        "category": "sl_guina",
+        "total": 15.0,
+        "human_score": 13.0,
+        "human_points": ["延伸产业链", "机械化智能化", "科技支撑", "销售渠道"],
+        "human_note": "评测者人工参考（非阅卷专家）",
+    },
+    "gx": {
+        "question": ('根据"给定资料1"，概括C市在推进城乡融合发展方面的主要做法。（15分）\n'
+                     '要求：（1）全面准确，条理清晰；（2）不超过200字。'),
+        "material": (
+            "材料1\nC市推进城乡融合发展：推动交通基础设施互联互通，开通城际公交，方便群众出行；"
+            "建立人才双向交流机制，选派干部挂职锻炼；推动产业协同发展，共建产业项目，打造企业生态圈；"
+            "推进公共服务资源共享，实施跨区域供水工程，推动基本公共服务均等化。"
+        ),
+        "answer": (
+            "一是推动交通基础设施互联互通。开通城际公交，便利城乡群众出行。"
+            "二是建立人才双向交流机制。选派干部挂职锻炼，促进城乡人才流动。"
+            "三是推动产业协同发展。共建产业项目，打造企业生态圈。"
+            "四是推进公共服务资源共享。实施跨区域供水工程，推动基本公共服务均等化。"
+        ),
+        "category": "sl_guina",
+        "total": 15.0,
+        "human_score": 14.0,
+        "human_points": ["交通基础设施互联互通", "人才双向交流机制", "产业协同发展", "公共服务资源共享"],
+        "human_note": "评测者人工参考（非阅卷专家；独立复测题）",
+    },
+    "fj": {
+        "question": ('请根据"给定资料1"，谈谈曾林社区是如何做好"村改居"后半篇文章的。（15分）'
+                     '要求：全面、准确、有条理。不超过300字。'),
+        "material": (
+            "材料1\n曾林社区以“近邻”“聚邻”“惠邻”三邻工作法推进“党建+”邻里中心建设："
+            "建设一心多点便民服务圈，打造居家养老服务；挖掘本土文化，建设人才驿站；"
+            "建立红色网格组织体系，推动服务下沉网格；引入社工组织，搭建线上线下议事平台；"
+            "联合共建卫生健康服务站，推动资源人员下沉，常态化开展服务活动。"
+        ),
+        "answer": (
+            "一是近邻服务便民。建设一心多点便民服务圈，完善居家养老照料服务，挖掘本土文化，建设人才驿站。"
+            "二是聚邻组织聚力。建立红色网格组织体系，推动服务下沉网格，引入社工组织，搭建线上线下议事平台。"
+            "三是惠邻健康惠民。联合共建卫生健康服务站，推动资源人员下沉，常态化开展服务活动。"
+        ),
+        "category": "sl_guina",
+        "total": 15.0,
+        "human_score": 12.5,
+        "human_points": ["近邻", "聚邻", "惠邻"],
+        "human_note": "评测者人工参考（非阅卷专家；独立复测题）",
+    },
+}
+
+
+def get_case(name: str) -> dict:
+    if name not in CASES:
+        raise KeyError(name)
+    return CASES[name]
+
 
 def norm_name(name: str) -> str:
     """比对要点名称前先去掉序号/标点/空白，避免「一、」这类噪声拉低 Jaccard。"""
@@ -78,12 +138,13 @@ def jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
-def resolve_reference(category: str, use_bank: bool) -> tuple[str, str]:
+def resolve_reference(category: str, use_bank: bool, question: str = QUESTION,
+                      material: str = MATERIAL) -> tuple[str, str]:
     """有真题命中就用固定子项清单；否则返回空串走 AI 自拟要点。"""
     if not use_bank:
         return "", "ai_generated"
     try:
-        hit = exam_bank.match(QUESTION, MATERIAL, category)
+        hit = exam_bank.match(question, material, category)
         if hit and hit["confidence"] == "high":
             return exam_bank.build_reference(hit["exam_id"], hit["q_no"]), "exam_bank"
     except exam_bank.ExamBankError as e:  # 数据坏了不该让评测莫名其妙挂掉
@@ -91,9 +152,15 @@ def resolve_reference(category: str, use_bank: bool) -> tuple[str, str]:
     return "", "ai_generated"
 
 
-async def grade_once(category: str, total: float, reference: str) -> dict | None:
+async def grade_once(category: str, total: float, reference: str,
+                     question: str = QUESTION, material: str = MATERIAL,
+                     answer: str = ANSWER, material_guard: bool = True) -> dict | None:
     messages = essay_rubric.build_grade_messages(
-        category, total, QUESTION, MATERIAL, ANSWER, reference)
+        category, total, question, material, answer, reference)
+    if not material_guard:
+        # 仅用于 A/B 复测：去掉生产提示词里的材料一致性约束
+        messages[1]["content"] = messages[1]["content"].replace(
+            essay_rubric.MATERIAL_GUARD_NOTE, "")
     raw = await ai.chat_once(messages, temperature=0.2)
     return essay_rubric.parse_grade_json(raw)
 
@@ -199,8 +266,10 @@ def render_report_md(report: dict) -> str:
     lines.append("")
     lines.append(f"- 生成时间：{report['generated_at']}")
     lines.append(f"- 标签：{report.get('label') or '—'}")
-    lines.append(f"- 固定输入：题型 `{report['params']['category']}`，满分 {report['params']['total']:g}，"
-                 f"连批 {report['params']['runs']} 次，采分点来源 `{report['reference_origin']}`")
+    lines.append(f"- 固定输入：用例 `{report.get('case', 'default')}`，题型 `{report['params']['category']}`，"
+                 f"满分 {report['params']['total']:g}，连批 {report['params']['runs']} 次，"
+                 f"采分点来源 `{report['reference_origin']}`"
+                 + ("（A/B 临时关闭材料一致性约束）" if report["params"].get("legacy_guard") else ""))
     lines.append(f"- 可复跑参数：`{report['params']['command']}`")
     lines.append("- 说明：稳定性与准确性分开报告；准确性以固定人工参考核对，不把模型输出当金标。")
     lines.append("")
@@ -283,50 +352,67 @@ def _ensure_api_key() -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(description="申论批改稳定性与准确性评测（联网）")
     ap.add_argument("--runs", type=int, default=3, help="连批次数，默认 3")
-    ap.add_argument("--category", default="sl_guina")
-    ap.add_argument("--total", type=float, default=15.0)
+    ap.add_argument("--case", default="default", choices=sorted(CASES),
+                    help="固定用例：default 为 P2 基线；gx/fj 为独立复测题")
+    ap.add_argument("--category", default="", help="默认取用例题型")
+    ap.add_argument("--total", type=float, default=0.0, help="默认取用例满分")
     ap.add_argument("--min-jaccard", type=float, default=0.7)
     ap.add_argument("--max-std", type=float, default=1.5)
     ap.add_argument("--no-bank", action="store_true",
                     help="即使命中真题库也不用固定子项（测 AI 自拟要点的稳定性）")
+    ap.add_argument("--legacy-guard", action="store_true",
+                    help="仅用于 A/B 复测：临时去掉生产提示词的材料一致性约束")
     ap.add_argument("--human-score", type=float, default=None,
                     help="人工参考分数（仅用于准确性核对，不影响稳定性门槛）")
-    ap.add_argument("--human-points", default="",
-                    help="人工参考要点，逗号/分号分隔，如：延伸产业链,机械化智能化")
-    ap.add_argument("--human-note", default="评测者人工参考（非阅卷专家）")
+    ap.add_argument("--human-points", default=None,
+                    help="人工参考要点，逗号/分号分隔；不传则取用例默认")
+    ap.add_argument("--human-note", default="")
     ap.add_argument("--label", default="", help="报告标签，如 with_bank / no_bank")
     ap.add_argument("--report-json", default="", help="机读报告输出路径")
     ap.add_argument("--report-md", default="", help="人读报告输出路径")
     args = ap.parse_args()
 
-    if args.category not in essay_rubric.RUBRICS:
-        ap.error(f"未知题型 {args.category}，可选：{', '.join(essay_rubric.RUBRICS)}")
+    case = get_case(args.case)
+    category = args.category or case["category"]
+    total = args.total or case["total"]
+    question = case["question"]
+    material = case["material"]
+    answer = case["answer"]
+    human_score = args.human_score if args.human_score is not None else case["human_score"]
+    human_points_raw = args.human_points if args.human_points is not None else ",".join(case["human_points"])
+    human_note = args.human_note or case["human_note"]
+
+    if category not in essay_rubric.RUBRICS:
+        ap.error(f"未知题型 {category}，可选：{', '.join(essay_rubric.RUBRICS)}")
     if not _ensure_api_key():
         print("未配置 DeepSeek API Key，先在「设置」里填好或设置环境变量 DEEPSEEK_API_KEY 再跑（此脚本必须联网）。",
               file=sys.stderr)
         return 2
 
-    reference, origin = resolve_reference(args.category, not args.no_bank)
-    print(f"采分点来源：{'真题库固定子项' if origin == 'exam_bank' else 'AI 自拟'}"
+    reference, origin = resolve_reference(category, not args.no_bank, question, material)
+    print(f"用例：{args.case} · 采分点来源：{'真题库固定子项' if origin == 'exam_bank' else 'AI 自拟'}"
           + (f"（{len(reference.splitlines())} 条子项）" if reference else ""),
           file=sys.stderr)
 
     results: list[dict] = []
     for i in range(args.runs):
         print(f"  · 第 {i + 1}/{args.runs} 次批改…", file=sys.stderr)
-        p = asyncio.run(grade_once(args.category, args.total, reference))
+        p = asyncio.run(grade_once(
+            category, total, reference, question, material, answer,
+            material_guard=not args.legacy_guard))
         if p is None:
             print("解析失败（模型没按 JSON 契约返回），本次作废。", file=sys.stderr)
             return 2
         results.append(p)
 
     st = build_stability(results, args.max_std, args.min_jaccard)
-    human_points = parse_human_points(args.human_points)
-    accuracy = build_accuracy(results, args.human_score, human_points, args.human_note)
+    human_points = parse_human_points(human_points_raw)
+    accuracy = build_accuracy(results, human_score, human_points, human_note)
     scores = st["scores"]
 
     print()
-    print(f"题型 {args.category}（满分 {args.total:g}）· 采分点来源 {origin} · 连批 {args.runs} 次")
+    print(f"用例 {args.case} · 题型 {category}（满分 {total:g}）· 采分点来源 {origin} · 连批 {args.runs} 次"
+          + (" · 已临时关闭材料一致性约束" if args.legacy_guard else ""))
     print("  总分：" + "、".join(f"{s:g}" for s in scores))
     print(f"  均值 {st['mean_score']:.2f}　标准差 {st['std']:.2f}")
     print(f"  要点 Jaccard 两两最低 {st['min_jaccard']:.2f}")
@@ -353,24 +439,27 @@ def main() -> int:
         report = {
             "generated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "label": args.label or ("no_bank" if args.no_bank else "with_bank"),
+            "case": args.case,
             "params": {
-                "category": args.category,
-                "total": args.total,
+                "case": args.case,
+                "category": category,
+                "total": total,
                 "runs": args.runs,
                 "no_bank": args.no_bank,
+                "legacy_guard": args.legacy_guard,
                 "reference_origin": origin,
                 "min_jaccard": args.min_jaccard,
                 "max_std": args.max_std,
-                "human_score": args.human_score,
+                "human_score": human_score,
                 "human_points": human_points,
-                "human_note": args.human_note,
+                "human_note": human_note,
                 "command": "python scripts/eval_grade_consistency.py " + " ".join(sys.argv[1:]),
             },
             "reference_origin": origin,
             "fixed_input": {
-                "question": QUESTION,
-                "material": MATERIAL,
-                "answer": ANSWER,
+                "question": question,
+                "material": material,
+                "answer": answer,
                 "reference": reference,
             },
             "stability": st,

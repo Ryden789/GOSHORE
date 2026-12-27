@@ -18,7 +18,7 @@ data/logs/
 # 申论批改错题库（含个人作答与成绩，仅本地留存）
 /错题库/
 # 手写 OCR 评测样本（可由 tools/ocr_toolkit/make_synth_eval.py 再生，避免入库图片/个人笔迹）
-/data/ocr_eval/
+/data/ocr_eval*/
 # 结项交付文档（二进制，随作业单独提交，不入库）
 /GOSHORE实验报告.docx
 /GOSHORE实验报告.pdf

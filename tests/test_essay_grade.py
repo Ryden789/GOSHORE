@@ -120,6 +120,13 @@ def test_build_grade_messages_with_reference():
     assert "JSON" in msgs[0]["content"]
     user = msgs[1]["content"]
     assert "参考答案要点" in user and "要点完整性" in user
+    assert essay_rubric.MATERIAL_GUARD_NOTE in user
+
+
+def test_build_grade_messages_without_reference_has_no_material_guard():
+    msgs = essay_rubric.build_grade_messages(
+        "zy_wenxian", 20, "写摘要", "材料正文", "我的作答", "")
+    assert essay_rubric.MATERIAL_GUARD_NOTE not in msgs[1]["content"]
 
 
 def test_build_grade_messages_without_reference_uses_self_draft():

@@ -55,6 +55,8 @@ MARGIN_X, MARGIN_TOP = 72, 150
 LINE_H = 56
 FONT_SIZE = 31
 TEXT_MAX_W = CANVAS_W - MARGIN_X * 2
+# 涂改类：划掉的错字（不计入金标）候选；模拟“写错→划掉→重写正确字”
+WRONG_CHARS = "错误草旧改误"
 
 
 def _pick_font(split: str, index: int) -> tuple[Path, str]:
@@ -92,6 +94,38 @@ def _layout_lines(font: ImageFont.FreeTypeFont, paragraphs: list[str]) -> list[s
     return lines
 
 
+def _make_correction_tokens(paragraphs: list[str], rng: random.Random) -> list[tuple[str, bool]]:
+    """生成带划掉错字的字符流：每个自然段挑 2 个汉字位置，先写错字（struck=True）再写正确字。"""
+    tokens: list[tuple[str, bool]] = []
+    for para in paragraphs:
+        chars = list(para)
+        cand = [i for i, c in enumerate(chars)
+                if "\u4e00" <= c <= "\u9fff" and 0 < i < len(chars) - 1]
+        picks = set(rng.sample(cand, min(2, len(cand)))) if cand else set()
+        for i, ch in enumerate(chars):
+            if i in picks:
+                tokens.append((rng.choice(WRONG_CHARS), True))
+            tokens.append((ch, False))
+    return tokens
+
+
+def _wrap_tokens(font: ImageFont.FreeTypeFont, tokens: list[tuple[str, bool]]) -> list[list[tuple[str, bool]]]:
+    lines: list[list[tuple[str, bool]]] = []
+    cur: list[tuple[str, bool]] = []
+    cur_w = 0.0
+    for ch, struck in tokens:
+        w = font.getlength(ch)
+        if cur and cur_w + w > TEXT_MAX_W:
+            lines.append(cur)
+            cur = []
+            cur_w = 0.0
+        cur.append((ch, struck))
+        cur_w += w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
 def _draw_grid(draw: ImageDraw.ImageDraw) -> None:
     grid_color = (198, 214, 231)
     # 横向书写线与纵向字格，模拟申论答题卡；颜色较浅，避免压过正文
@@ -117,26 +151,8 @@ def _add_weak_light(img: Image.Image, rng: random.Random) -> Image.Image:
     return out.filter(ImageFilter.GaussianBlur(radius=0.55))
 
 
-def _add_corrections(draw: ImageDraw.ImageDraw, rng: random.Random, lines: list[str], font) -> int:
-    """在正文上叠加少量涂改划线/墨点；金标仍按最终应保留正文计。"""
-    count = 0
-    ink = (28, 32, 40)
-    for _ in range(rng.randint(3, 5)):
-        if not lines:
-            break
-        idx = rng.randrange(len(lines))
-        y = MARGIN_TOP + idx * LINE_H + rng.randint(6, 30)
-        x1 = MARGIN_X + rng.randint(0, max(1, TEXT_MAX_W - 180))
-        x2 = x1 + rng.randint(45, 150)
-        draw.line([(x1, y), (x2, y + rng.randint(-8, 8))], fill=ink, width=3)
-        draw.line([(x1, y + 6), (x2, y + rng.randint(-4, 10))], fill=ink, width=2)
-        count += 1
-    return count
-
-
 def _render_one(split: str, idx: int, text_order: list[str], rng: random.Random, out_img: Path, font_path: Path):
     font = ImageFont.truetype(str(font_path), FONT_SIZE)
-    lines = _layout_lines(font, text_order)
     bg = (250, 249, 243)
     img = Image.new("RGB", (CANVAS_W, CANVAS_H), bg)
     draw = ImageDraw.Draw(img)
@@ -144,14 +160,30 @@ def _render_one(split: str, idx: int, text_order: list[str], rng: random.Random,
 
     ink = (26, 30, 38)
     jitter = {"工整": 0.4, "快速": 2.6, "涂改": 1.4, "弱光": 1.8}[split]
-    for i, line in enumerate(lines):
-        y = MARGIN_TOP + i * LINE_H + rng.uniform(-jitter, jitter)
-        x = MARGIN_X + rng.uniform(-jitter * 0.5, jitter * 0.5)
-        draw.text((x, y), line, font=font, fill=ink)
-
     strike_count = 0
     if split == "涂改":
-        strike_count = _add_corrections(draw, rng, lines, font)
+        # 涂改口径：错字被划掉且不计入金标，正确字紧接其后；金标只保留最终正文
+        token_lines = _wrap_tokens(font, _make_correction_tokens(text_order, rng))
+        gold_lines = ["".join(ch for ch, struck in line if not struck) for line in token_lines]
+        for i, line in enumerate(token_lines):
+            y = MARGIN_TOP + i * LINE_H + rng.uniform(-jitter, jitter)
+            x = MARGIN_X + rng.uniform(-jitter * 0.5, jitter * 0.5)
+            for ch, struck in line:
+                draw.text((x, y), ch, font=font, fill=ink)
+                w = font.getlength(ch)
+                if struck:
+                    strike_count += 1
+                    yy = y + FONT_SIZE * 0.55
+                    draw.line([(x + 2, yy), (x + w - 2, yy)], fill=ink, width=3)
+                    draw.line([(x + 3, yy - 4), (x + w - 3, yy + 4)], fill=ink, width=2)
+                x += w
+    else:
+        lines = _layout_lines(font, text_order)
+        gold_lines = list(lines)
+        for i, line in enumerate(lines):
+            y = MARGIN_TOP + i * LINE_H + rng.uniform(-jitter, jitter)
+            x = MARGIN_X + rng.uniform(-jitter * 0.5, jitter * 0.5)
+            draw.text((x, y), line, font=font, fill=ink)
 
     angle = {"工整": rng.uniform(-0.35, 0.35), "快速": rng.uniform(1.4, 3.2),
              "涂改": rng.uniform(0.6, 1.8), "弱光": rng.uniform(0.8, 2.2)}[split]
@@ -166,7 +198,7 @@ def _render_one(split: str, idx: int, text_order: list[str], rng: random.Random,
     out_img.parent.mkdir(parents=True, exist_ok=True)
     quality = 90 if split != "弱光" else 82
     img.save(out_img, format="JPEG", quality=quality, optimize=True)
-    return lines, strike_count, angle
+    return gold_lines, strike_count, angle
 
 
 def generate_dataset(out_dir: str | Path = DEFAULT_OUT, per_split: int = 5, seed: int = DEFAULT_SEED) -> dict:
@@ -177,11 +209,12 @@ def generate_dataset(out_dir: str | Path = DEFAULT_OUT, per_split: int = 5, seed
 
     manifest: dict = {
         "generator": "tools/ocr_toolkit/make_synth_eval.py",
+        "generator_version": "v2",
         "kind": "synthetic_handwriting",
         "seed": seed,
         "per_split": per_split,
         "splits": list(SPLITS),
-        "note": "合成手写体样本，用于可复现基线；不等同于真实多书写者手写样本",
+        "note": "合成手写体样本，用于可复现基线；涂改类划掉的错字不计入金标；不等同于真实多书写者手写样本",
         "samples": [],
     }
     sample_no = 0
@@ -198,7 +231,7 @@ def generate_dataset(out_dir: str | Path = DEFAULT_OUT, per_split: int = 5, seed
             out_img = out / img_rel
             lines, strike_count, angle = _render_one(
                 split, sample_no, paragraphs, rng, out_img, font_path)
-            gold = "\n".join(lines)
+            gold = "\n".join(lines)  # 涂改类已剔除被划掉的错字，只保留最终正文
             label_path = labels_dir / f"{sample_id}.txt"
             label_path.write_text(gold, encoding="utf-8")
             img_bytes = out_img.read_bytes()

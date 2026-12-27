@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 
 from tools.ocr_toolkit import engine as ocr_engine
@@ -92,6 +93,7 @@ def test_synth_dataset_deterministic_and_in_range(tmp_path: Path):
     m1 = make_synth_eval.generate_dataset(tmp_path / "a", per_split=1, seed=123)
     m2 = make_synth_eval.generate_dataset(tmp_path / "b", per_split=1, seed=123)
     assert [s["split"] for s in m1["samples"]] == list(make_synth_eval.SPLITS)
+    assert m1["generator_version"] == "v2"
     assert m1 == m2
     for s in m1["samples"]:
         assert 400 <= s["chars"] <= 1000
@@ -100,6 +102,16 @@ def test_synth_dataset_deterministic_and_in_range(tmp_path: Path):
         assert img.is_file() and label.is_file()
         assert len(ev.clean_text(label.read_text(encoding="utf-8"))) == s["chars"]
         assert (tmp_path / "a" / s["image"]).read_bytes() == (tmp_path / "b" / s["image"]).read_bytes()
+        if s["split"] == "涂改":
+            assert s["strike_marks"] > 0
+
+
+def test_correction_tokens_exclude_struck_chars_from_gold():
+    rng = random.Random(7)
+    para = make_synth_eval.PARAGRAPHS[0]
+    tokens = make_synth_eval._make_correction_tokens([para], rng)
+    assert any(struck for _, struck in tokens)
+    assert "".join(ch for ch, struck in tokens if not struck) == para
 
 
 def test_run_eval_report_with_fake_engine(tmp_path: Path):

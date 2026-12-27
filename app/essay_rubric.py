@@ -309,6 +309,13 @@ MATERIAL_LIMIT = 12000
 REFERENCE_LIMIT = 6000
 
 
+MATERIAL_GUARD_NOTE = (
+    "判定时以考生本次提交的【给定材料】为准：参考子项中提到的细节"
+    "若在给定材料中找不到依据，不得作为扣分或判缺失的理由；"
+    "给定材料为空时，仅按题目与作答本身判定。"
+)
+
+
 def build_grade_messages(category: str, total: int, question: str, material: str,
                          answer: str, reference: str = "") -> list[dict]:
     """构造批改 2.0 的 messages（强制 JSON 输出）。
@@ -328,7 +335,8 @@ def build_grade_messages(category: str, total: int, question: str, material: str
                      "不要增删子项，也不要自行改判分值。\n"
                      "输出时 points 的顺序与条数必须与上面子项一一对应；"
                      "每条 points 的 name 必须**逐字照抄**子项里「——」之前的概括词，"
-                     "不得改写、缩略、补字或换一种说法。\n\n")
+                     "不得改写、缩略、补字或换一种说法。\n"
+                     f"{MATERIAL_GUARD_NOTE}\n\n")
     else:
         ref_block = (
             "【参考答案】（考生未提供）\n"
