@@ -1,0 +1,28 @@
+2026-12-27 申论失分点复习（EWR-001）验证记录
+
+1. 新增双端测试
+命令：python -m pytest tests/test_essay_weak_review.py -q
+结果：5 passed（6.08 s）
+覆盖：
+- 老库惰性补列与事件回填（升级后重试最近批改不重复计数）
+- 同一 grade_id 重试/同批重复要点去重（miss_count 只计一次）
+- 缺失、部分命中入队，命中忽略
+- 详情含题目/原答/关联批改；批改记录删除后返回可读 grade_hint
+- 桌面 FastAPI：批改入队 → 到期查看 → 补写 → 自评通过/未通过 → 排期更新 → 重新读取持久化结果
+- APK goshor_server：固定样本 SSE 批改入队 → dashboard 聚合 → 到期详情 → 补写自评 → 重新读取持久化结果 → 批改缺失提示
+
+2. 相关回归
+命令：python -m pytest tests/test_essay_grade.py tests/test_mobile_routes.py tests/test_async_render_guard.py tests/test_frontend_error_guard.py -q
+结果：52 passed（6.36 s）
+命令：python -m pytest tests/test_notes_version.py tests/test_entry_encoding.py -q
+结果：11 passed（1.28 s），三处静态资源版本一致为 20261227-sl25
+
+3. 全量回归
+命令：python -m pytest tests -q
+结果：1500 passed, 1 warning（149.48 s）
+命令：python -m ruff check .
+结果：All checks passed!
+
+4. 移动端浏览器 E2E
+命令：python scripts/e2e_mobile.py
+结果：E2E 全部通过（42 个路由零 JS 报错、零横向溢出；ENC-001/ENC-002 通过，当前缓存 goshore-20261227-sl25-shell）
