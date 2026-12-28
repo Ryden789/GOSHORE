@@ -491,6 +491,7 @@ function route() {
   else if (name === "review") dispatch(renderReview);
   else if (name === "shizheng") dispatch(renderShizheng);
   else if (name === "essay") dispatch(renderEssay);
+  else if (name === "topics") dispatch(() => renderTopics(parts[1] || ""));
   else if (name === "grade") dispatch(() => renderGrade(parts[1] || ""));
   else if (name === "formula") dispatch(renderFormula);
   else if (name === "logic") dispatch(renderLogic);
@@ -5680,6 +5681,15 @@ async function renderReview() {
     const pts = (g && g.points) || [];
     box.innerHTML = `<div class="panel" style="margin-top:12px;border-left:4px solid var(--cinnabar)">
       <h3 style="margin:0 0 6px">${esc(d.point_name)} <small class="muted" style="font-weight:400">${esc(d.reason || "")} · 缺 ${d.miss_count} 次 · 第 ${d.stage} 档</small></h3>
+      ${d.capability ? `<div style="margin-bottom:8px"><span class="tag">能力：${esc(d.capability)}</span></div>` : ""}
+      ${(d.occurrences || []).length ? `<div style="margin-bottom:8px"><b>按评分项追溯</b>${d.occurrences.slice(0, 6).map(o => `<div class="muted" style="font-size:calc(12.5px * var(--fs));padding:4px 0;border-bottom:1px dashed var(--line)">
+        ${esc(o.task_title || o.task_id || "批改")} · ${esc(o.status || "")} · ${esc(o.score)}/${esc(o.full)} · <a href="#/grade/${o.grade_id}">#${o.grade_id}</a>
+        <div>原题：${esc((o.question || "").slice(0, 90))}</div>
+        ${o.evidence && o.evidence.paragraph_label ? `<div>证据：${esc(o.evidence.paragraph_label)}「${esc((o.evidence.quote || "").slice(0, 60))}」${o.evidence.located === false ? "（待核）" : ""}</div>` : ""}
+        ${o.answer_quote ? `<div>原答：${esc(o.answer_quote)}</div>` : ""}
+      </div>`).join("")}</div>` : ""}
+      ${(d.rewrite_versions || []).length ? `<div style="margin-bottom:8px"><b>补写版本</b>${d.rewrite_versions.slice(-5).map(v => `<div class="muted" style="font-size:calc(12.5px * var(--fs));padding:2px 0">v${esc(v.version)} · ${v.parent_submission_id ? "补写" : "原答"} · ${esc((v.answer || "").slice(0, 60))}${v.grade_id ? ` · <a href="#/grade/${v.grade_id}">批改 #${v.grade_id}</a>` : ""}</div>`).join("")}</div>` : ""}
+      ${(d.retest_tasks || []).length ? `<div style="margin-bottom:8px"><b>新材料复测</b>${d.retest_tasks.slice(0, 4).map(t => `<a class="btn btn-sm" style="margin:4px 6px 0 0" href="#/topics/${encodeURIComponent(t.task_id)}">${esc(t.topic_title)} · ${esc(t.code)} ${esc(t.title)}</a>`).join("")}</div>` : ""}
       ${g ? `
         <div style="margin-bottom:8px"><b>题目</b><div class="sz-content">${md(g.question || "")}</div></div>
         <div style="margin-bottom:8px"><b>原答</b><div class="sz-content">${md(g.answer || "")}</div></div>
@@ -5882,6 +5892,393 @@ async function renderShizheng() {
    申论 · 综应
 ===================================================== */
 
+/* =====================================================
+   同材五问 · 地方专题工作区（EXAM-P1-001）
+===================================================== */
+function topicSid() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+  return "s-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+}
+function topicFmtTime(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  return `${d.getMonth() + 1}-${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+function topicGradeHtml(d) {
+  const items = d.items || [];
+  const snap = d.task_snapshot || {};
+  const pending = Number(d.pending_full || 0) > 0;
+  return `<div class="panel topic-grade" data-gid="${d.grade_id}" style="border-left:4px solid var(--indigo)">
+    <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">
+      <div>
+        <h3 style="margin:0 0 6px">${esc(snap.title || d.question || "批改结果")}</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;font-size:calc(12.5px * var(--fs));color:var(--ink-3)">
+          <span class="tag">来源：${esc(d.source_label || "历史批改")}</span>
+          ${d.checklist_version ? `<span class="tag">清单 v${esc(d.checklist_version)}</span>` : ""}
+          ${d.material_version ? `<span class="tag">材料 v${esc(d.material_version)}</span>` : ""}
+          ${d.revision_version ? `<span class="tag">补写 v${esc(d.revision_version)}</span>` : ""}
+          <span>#${esc(d.grade_id)} · ${topicFmtTime(d.created_at)}</span>
+        </div>
+      </div>
+      <div style="text-align:right">
+        <div style="font-size:calc(24px * var(--fs));font-weight:700;color:var(--indigo)">${esc(d.score_display || (d.score + "/" + d.total))}</div>
+        <div style="font-size:calc(12px * var(--fs));color:var(--ink-3)">${pending ? "已核得分（不含待核项）" : "清单核分"}</div>
+      </div>
+    </div>
+    ${d.replayed ? `<div class="muted" style="margin-top:8px">已恢复原批改（同一提交编号只产生一份批改，未重复入队）</div>` : ""}
+    ${d.review_note ? `<div class="muted" style="margin-top:8px">复核说明：${esc(d.review_note)}</div>` : ""}
+    ${pending ? `<div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:rgba(201,138,46,.12);color:var(--amber);font-size:calc(13px * var(--fs))">有 ${d.pending_full} 分引文待核：模型引文未在材料中定位，未计入已核得分；请核对原文后修订。</div>` : ""}
+    ${d.answer ? `<div style="margin-top:10px"><b>本次作答</b><div style="white-space:pre-wrap;margin-top:4px;line-height:1.75">${esc(d.answer)}</div></div>` : ""}
+    <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px">
+      ${items.map(it => {
+        const ev = it.evidence || {};
+        const iid = it.item_id || it.id || "";
+        const bad = it.status !== "命中";
+        return `<div class="topic-item" data-item="${esc(iid)}" style="border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--card)">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <b>${esc(it.name || iid)}</b>
+            <span class="tag" style="${it.pending ? "color:var(--amber)" : ""}">${esc(it.status || "")}</span>
+            <span style="font-size:calc(12.5px * var(--fs));color:var(--ink-3)">${esc(it.score)} / ${esc(it.full)} 分</span>
+            ${it.capability ? `<span class="tag">能力：${esc(it.capability)}</span>` : ""}
+          </div>
+          ${it.comment ? `<div class="muted" style="margin-top:4px">${esc(it.comment)}</div>` : ""}
+          ${ev && (ev.quote || ev.reason) ? `<div class="muted" style="margin-top:4px">证据段落：${esc(ev.paragraph_label || ev.paragraph_id || "—")}${ev.located === false ? "（待核）" : ""}
+            ${ev.quote ? `<div>材料引文：${esc(ev.quote)}</div>` : ""}
+            ${ev.located === false ? `<div style="color:var(--cinnabar)">${esc(ev.reason || "材料中未找到该引文")}</div>` : ""}</div>` : ""}
+          ${it.proposed_quote ? `<div class="muted" style="margin-top:4px">模型原引文（保留待核）：${esc(it.proposed_quote)}</div>` : ""}
+          ${it.answer_quote ? `<div class="muted" style="margin-top:4px">你的原答：${esc(it.answer_quote)}</div>` : ""}
+          ${bad && it.missing_example ? `<div class="muted" style="margin-top:4px">可补写：${esc(it.missing_example)}</div>` : ""}
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            ${ev && ev.paragraph_id ? `<button class="btn btn-sm topic-goto-para" data-pid="${esc(ev.paragraph_id)}">回到材料 ${esc(ev.paragraph_id)}</button>` : ""}
+            ${bad ? `<button class="btn btn-sm topic-rewrite" data-item="${esc(iid)}">补写这句话</button>` : ""}
+          </div>
+        </div>`;
+      }).join("")}
+    </div>
+    ${d.reference_answer ? `<details style="margin-top:12px"><summary style="cursor:pointer;color:var(--ink-2)">参考作答（提交后可见）</summary><div style="white-space:pre-wrap;margin-top:6px;line-height:1.8">${esc(d.reference_answer)}</div></details>` : ""}
+    ${d.weak_points && d.weak_points.length ? `<div class="muted" style="margin-top:10px">已入复习队列：${d.weak_points.map(w => esc(w.point_name || w.name || "")).join("、")}（可在「申论失分点」按能力追溯原题与补写版本）</div>` : ""}
+    <div id="topicRewriteBox"></div>
+  </div>`;
+}
+function bindTopicGrade(root, handlers) {
+  $$(".topic-goto-para", root).forEach(b => b.onclick = () => handlers.goto(b.dataset.pid));
+  $$(".topic-rewrite", root).forEach(b => b.onclick = () => handlers.rewrite(b.dataset.item));
+}
+function openTopicRewrite(root, current, itemId, onSubmit) {
+  const box = root.querySelector("#topicRewriteBox");
+  if (!box) return;
+  const item = (current.items || []).find(i => String(i.item_id || i.id) === String(itemId)) || {};
+  const docType = (current.task_snapshot || {}).doc_type || "";
+  const oldText = current.answer || "";
+  box.innerHTML = `<div class="panel" style="margin-top:12px;border-left:4px solid var(--amber)">
+    <b>补写这句话 · ${esc(item.name || itemId)}</b>
+    <div class="muted" style="margin-top:4px">默认仅复核受影响项，其余项沿用原判且不重复计分；原首答保留。${item.missing_example ? "可补：" + esc(item.missing_example) : ""}</div>
+    <textarea id="topicRewriteText" rows="6" style="width:100%;margin:8px 0">${esc(oldText)}</textarea>
+    <label class="muted" style="display:flex;align-items:center;gap:6px"><input type="checkbox" id="topicFullReview"> 修改涉及多段或文种表达，复核全文</label>
+    <div id="topicRewriteMsg" class="muted" style="margin:6px 0"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary" id="topicRewriteSubmit">提交补写并复核</button>
+      <button class="btn" id="topicRewriteCancel">取消</button>
+    </div>
+  </div>`;
+  const ta = $("#topicRewriteText", box);
+  ta.oninput = () => {
+    const now = ta.value;
+    let p = 0;
+    while (p < oldText.length && p < now.length && oldText[p] === now[p]) p++;
+    let s = 0;
+    while (s < oldText.length - p && s < now.length - p &&
+           oldText[oldText.length - 1 - s] === now[now.length - 1 - s]) s++;
+    const changed = Math.max(oldText.length - p - s, now.length - p - s);
+    const big = changed > 80 || (/通知|公文|讲话|倡议|报告|公开信/.test(docType) && changed > 30);
+    if (big) {
+      $("#topicFullReview", box).checked = true;
+      $("#topicRewriteMsg", box).textContent = "检测到修改可能影响多段或文种表达，已勾选复核全文；如只改这一句可手动取消。";
+    }
+  };
+  $("#topicRewriteCancel", box).onclick = () => { box.innerHTML = ""; };
+  $("#topicRewriteSubmit", box).onclick = async () => {
+    const text = ta.value.trim();
+    if (!text) { $("#topicRewriteMsg", box).textContent = "补写内容不能为空"; return; }
+    $("#topicRewriteSubmit", box).disabled = true;
+    $("#topicRewriteMsg", box).textContent = "复核中…";
+    try {
+      await onSubmit(text, itemId, $("#topicFullReview", box).checked);
+    } catch (e) {
+      $("#topicRewriteMsg", box).textContent = "提交失败：" + e.message;
+      $("#topicRewriteSubmit", box).disabled = false;
+    }
+  };
+}
+
+async function renderTopics(taskId) {
+  const data = await api("/api/topics");
+  const topics = data.topics || [];
+  const allTasks = [];
+  topics.forEach(t => { (t.tasks || []).forEach(k => allTasks.push(Object.assign({}, k, { topic: t }))); });
+  if (!taskId) {
+    view.innerHTML = `
+      <div class="page-head rise">
+        <h1 class="page-title">同材五问 · 地方专题</h1>
+        <p class="page-desc">原创模拟材料（非官方真题）· 审校 ${esc(data.review_date || "")} · 三个地方专题、12 个任务，每个任务独立清单 10 分</p>
+      </div>
+      <div class="panel rise rise-1" style="border-left:4px solid var(--amber)">
+        <b>原创模拟 · 编辑评审</b>
+        <div class="muted" style="margin-top:4px">本目录为独立原创材料与任务，与真题库分开统计；主攻/第二目标卷别任务优先排序，切换角色会自动保存草稿。</div>
+      </div>
+      ${topics.map(t => `
+        <div class="panel rise" style="margin-top:12px">
+          <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <div><h3 style="margin:0 0 4px">${esc(t.title)}</h3><div class="muted">${esc(t.summary || "")}</div></div>
+            <div class="muted" style="text-align:right">材料 v${esc(t.material.version)} · 草稿 ${t.progress.drafts} · 作答 ${t.progress.submissions}</div>
+          </div>
+          <div class="muted" style="margin-top:6px">能力：${(t.abilities || []).map(a => esc(a)).join(" · ")}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+            ${(t.tasks || []).map(k => `<a class="btn btn-sm" href="#/topics/${encodeURIComponent(k.id)}">${esc(k.code)} · ${esc(k.title)}<span class="muted">（${esc(k.target_name)}）${k.draft ? " · 有草稿" : ""}${k.submission_count ? " · 已交 " + k.submission_count : ""}</span></a>`).join("")}
+          </div>
+        </div>`).join("")}`;
+    return;
+  }
+  const task = allTasks.find(x => x.id === taskId);
+  if (!task) {
+    view.innerHTML = `<div class="panel"><h3>任务不存在</h3><a class="btn btn-primary" href="#/topics">返回专题列表</a></div>`;
+    return;
+  }
+  const topic = task.topic;
+  const [dr, hist] = await Promise.all([
+    api("/api/topics/drafts/" + encodeURIComponent(taskId)),
+    api("/api/topics/history?task_id=" + encodeURIComponent(taskId)),
+  ]);
+  const draft = dr.draft || {};
+  let selectedPara = draft.selected_paragraph || "";
+  let pendingSid = "";
+  let currentGrade = null;
+  let saveTimer = null;
+
+  view.innerHTML = `
+    <div class="page-head rise" style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start">
+      <div>
+        <h1 class="page-title">${esc(topic.title)} · ${esc(task.code)} ${esc(task.title)}</h1>
+        <p class="page-desc">${esc(task.target_name)} · ${esc(task.role)} · ${esc(task.doc_type)} · 限 ${esc(task.limit)} 字 · 清单 v${esc(task.checklist_version)} · 原创模拟</p>
+      </div>
+      <a class="btn" href="#/topics">← 专题列表</a>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px" id="topicTaskTabs">
+      ${(topic.tasks || []).map(k => `<a class="btn btn-sm ${k.id === task.id ? "btn-primary" : ""}" href="#/topics/${encodeURIComponent(k.id)}">${esc(k.code)} ${esc(k.title)} · ${esc(k.target_name)}${k.id === task.id && draft.content ? " · 草稿" : ""}</a>`).join("")}
+    </div>
+    <div class="topic-grid">
+      <div class="panel" id="topicMaterial" style="max-height:72vh;overflow:auto;position:sticky;top:12px">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+          <b>材料 · ${esc(topic.material.title)}</b>
+          <span class="tag">材料 v${esc(topic.material.version)} · 原创模拟</span>
+        </div>
+        <div class="muted" style="margin:6px 0 10px">${esc(topic.summary || "")}</div>
+        ${(topic.material.paragraphs || []).map(p => `<div class="topic-para ${p.id === selectedPara ? "active" : ""}" id="topicPara-${esc(p.id)}" data-pid="${esc(p.id)}" style="margin-bottom:10px;line-height:1.85;cursor:pointer">
+          <span class="tag">${esc(p.label || p.id)}</span>
+          <div style="margin-top:4px;white-space:pre-wrap">${esc(p.text)}</div>
+        </div>`).join("")}
+      </div>
+      <div>
+        <div class="panel">
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <b>${esc(task.code)} · ${esc(task.title)}</b>
+            <span class="muted" id="topicSaveState">${draft.updated_at ? "草稿已恢复 · " + topicFmtTime(draft.updated_at) : "未保存草稿"}</span>
+          </div>
+          <div class="muted" style="margin:6px 0">${esc(task.role)}｜${esc(task.doc_type)}｜限 ${esc(task.limit)} 字</div>
+          <div style="margin:8px 0 10px;line-height:1.8"><b>题目</b>：${esc(task.question)}</div>
+          <textarea id="topicAnswer" rows="12" placeholder="在此作答；切换任务或角色会自动保存草稿（内容、光标、材料选中段落）" style="width:100%;line-height:1.8">${esc(draft.content || "")}</textarea>
+          <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px">
+            <span class="muted" id="topicCount">0 字</span>
+            <span class="muted">提交前不显示参考答案；失分点自动入复习队列</span>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+            <button class="btn btn-primary" id="topicGrade">提交批改</button>
+            <button class="btn" id="topicSelfEval">离线清单自评</button>
+            <button class="btn" id="topicSave">保存草稿</button>
+            <button class="btn" id="topicLast" ${task.last_submission ? "" : "disabled"}>查看上次作答</button>
+          </div>
+          <div id="topicSelfBox" style="display:none;margin-top:10px"></div>
+        </div>
+        <div id="topicResult" style="margin-top:12px"></div>
+        <div class="panel" style="margin-top:12px">
+          <b>本题历史批改</b>
+          <div class="muted" style="margin-top:4px">点击可按当时版本快照回放（清单更新后仍显示旧版）</div>
+          <div id="topicHistory" style="margin-top:8px"></div>
+        </div>
+      </div>
+    </div>`;
+
+  const mat = $("#topicMaterial");
+  const ans = $("#topicAnswer");
+  const stateEl = $("#topicSaveState");
+  const countEl = $("#topicCount");
+  const resultEl = $("#topicResult");
+  const histEl = $("#topicHistory");
+
+  function countWords() {
+    const n = (ans.value || "").replace(/\s/g, "").length;
+    countEl.textContent = `${n} 字`;
+  }
+  function draftPayload() {
+    return {
+      task_id: taskId, topic_id: topic.id,
+      content: ans.value || "", cursor_pos: ans.selectionStart || 0,
+      selected_paragraph: selectedPara, panel: "answer",
+      scroll: { material: mat ? mat.scrollTop : 0, page: window.scrollY },
+    };
+  }
+  async function saveDraft(force) {
+    if (!force && !ans.value && !selectedPara) return;
+    try {
+      await api("/api/topics/drafts", draftPayload());
+      stateEl.textContent = "草稿已保存 · " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    } catch (e) {
+      stateEl.textContent = "草稿保存失败：" + e.message;
+    }
+  }
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveDraft(false), 600);
+  }
+  function selectPara(pid, doScroll) {
+    selectedPara = pid;
+    $$(".topic-para", mat).forEach(el => el.classList.toggle("active", el.dataset.pid === pid));
+    const el = $("#topicPara-" + pid);
+    if (doScroll && el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  function gotoPara(pid) {
+    selectPara(pid, true);
+    if (mat) mat.scrollTop = Math.max(0, mat.scrollTop - 80);
+    scheduleSave();
+  }
+  function renderHistory() {
+    const rows = hist.items || [];
+    histEl.innerHTML = rows.length ? rows.map(r => `<div class="topic-hist" data-gid="${r.grade_id}" style="padding:6px 0;border-bottom:1px dashed var(--line);cursor:pointer;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <span>#${esc(r.grade_id)} · ${esc(r.score_display || (r.score + "/" + r.total_score))} · ${esc(r.source_label || "")}${r.revision_version ? " · 补写 v" + esc(r.revision_version) : ""}</span>
+      <span class="muted">${topicFmtTime(r.created_at)} →</span>
+    </div>`).join("") : `<div class="muted">还没有批改记录</div>`;
+    $$(".topic-hist", histEl).forEach(el => el.onclick = async () => {
+      try {
+        const d = await api("/api/topics/grades/" + el.dataset.gid);
+        showGrade(d, true);
+      } catch (e) { toast("回放失败：" + e.message); }
+    });
+  }
+  function showGrade(d, isReplay) {
+    currentGrade = d;
+    resultEl.innerHTML = topicGradeHtml(d);
+    bindTopicGrade(resultEl, {
+      goto: gotoPara,
+      rewrite: itemId => openTopicRewrite(resultEl, currentGrade, itemId, submitRevision),
+    });
+    if (!isReplay) {
+      const item = { grade_id: d.grade_id, score: d.score, total_score: d.total, source_label: d.source_label, created_at: d.created_at, revision_version: d.submission ? d.submission.version : 0 };
+      hist.items = [item].concat((hist.items || []).filter(x => x.grade_id !== d.grade_id));
+      hist.total = (hist.total || 0) + 1;
+      renderHistory();
+    }
+    resultEl.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  async function submitGrade(mode, selfItems) {
+    const answer = (ans.value || "").trim();
+    if (!answer) { toast("请先作答"); return; }
+    if (!pendingSid) pendingSid = topicSid();
+    const btn = $("#topicGrade");
+    if (btn) btn.disabled = true;
+    try {
+      const payload = { task_id: taskId, answer, submission_id: pendingSid, mode: mode || "local", hint_used: false };
+      if (selfItems) payload.self_items = selfItems;
+      const d = await api("/api/topics/grade", payload);
+      pendingSid = "";
+      if (!d.ok) throw new Error(d.error || "批改失败");
+      showGrade(d, false);
+    } catch (e) {
+      toast("提交失败（保留提交编号可重试）：" + e.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+  async function submitRevision(text, itemId, fullReview) {
+    const sid = topicSid();
+    const payload = {
+      task_id: taskId, answer: text, submission_id: sid,
+      parent_submission_id: currentGrade.submission_id,
+      revised_item_id: itemId, force_full_review: !!fullReview,
+    };
+    const d = await api("/api/topics/grade", payload);
+    if (!d.ok) throw new Error(d.error || "复核失败");
+    ans.value = text;
+    countWords();
+    scheduleSave();
+    showGrade(d, false);
+  }
+  function openSelfBox() {
+    const box = $("#topicSelfBox");
+    if (!box) return;
+    box.style.display = "block";
+    box.innerHTML = `<div style="border-top:1px dashed var(--line);padding-top:10px">
+      <b>离线清单自评</b>
+      <div class="muted" style="margin:4px 0 8px">没有模型也可按清单勾选自评；提交后来源标为「离线清单自评」，可回看但不等同清单核分。</div>
+      ${(task.items || []).map(it => `<label style="display:flex;justify-content:space-between;gap:8px;align-items:center;padding:4px 0">
+        <span>${esc(it.name)} <span class="muted">（${esc(it.capability || "")} · ${esc(it.full)} 分）</span></span>
+        <select class="topic-self-item" data-id="${esc(it.id)}" style="min-width:110px">
+          <option value="命中">命中</option>
+          <option value="部分命中">部分命中</option>
+          <option value="缺失" selected>缺失</option>
+        </select>
+      </label>`).join("")}
+      <button class="btn btn-primary" id="topicSelfSubmit" style="margin-top:8px">提交自评</button>
+    </div>`;
+    $("#topicSelfSubmit", box).onclick = () => {
+      const map = {};
+      $$(".topic-self-item", box).forEach(s => { map[s.dataset.id] = s.value; });
+      submitGrade("self_eval", map);
+    };
+  }
+
+  // 恢复草稿：内容、光标、选中段落、材料滚动位置
+  ans.value = draft.content || "";
+  countWords();
+  if (selectedPara) selectPara(selectedPara, false);
+  if (draft.cursor_pos) {
+    const pos = Math.min(Number(draft.cursor_pos) || 0, ans.value.length);
+    try { ans.setSelectionRange(pos, pos); } catch (e) {}
+  }
+  requestAnimationFrame(() => {
+    if (mat && draft.scroll && draft.scroll.material) mat.scrollTop = Number(draft.scroll.material) || 0;
+    if (draft.scroll && draft.scroll.page) window.scrollTo(0, Number(draft.scroll.page) || 0);
+  });
+  ans.addEventListener("input", () => { countWords(); scheduleSave(); });
+  ans.addEventListener("keyup", scheduleSave);
+  ans.addEventListener("click", scheduleSave);
+  ans.addEventListener("blur", () => saveDraft(true));
+  $$(".topic-para", mat).forEach(el => el.onclick = () => { selectPara(el.dataset.pid, false); scheduleSave(); });
+  $("#topicSave").onclick = () => saveDraft(true);
+  $("#topicGrade").onclick = () => submitGrade("local");
+  $("#topicSelfEval").onclick = openSelfBox;
+  $("#topicLast").onclick = async () => {
+    if (!task.last_submission || !task.last_submission.grade_id) return;
+    try { showGrade(await api("/api/topics/grades/" + task.last_submission.grade_id), true); }
+    catch (e) { toast("读取失败：" + e.message); }
+  };
+  $("#topicTaskTabs").addEventListener("click", async e => {
+    const a = e.target.closest("a");
+    if (!a) return;
+    e.preventDefault();
+    clearTimeout(saveTimer);
+    await saveDraft(true);
+    location.hash = a.getAttribute("href");
+  });
+  window.addEventListener("beforeunload", () => {
+    clearTimeout(saveTimer);
+    const p = draftPayload();
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon("/api/topics/drafts", new Blob([JSON.stringify(p)], { type: "application/json" }));
+    }
+  }, { once: true });
+  renderHistory();
+}
+
 async function renderEssay() {
   const k = await api("/api/knowledge/essay");
   let cur = "shenlun";
@@ -5889,6 +6286,7 @@ async function renderEssay() {
     <div class="page-head rise">
       <h1 class="page-title">申论 · 综应方法论</h1>
       <p class="page-desc">题型拆解与提分要点 · 主观题的本质是「从材料找点、按题干组装」</p>
+      <div style="margin-top:10px"><a class="btn btn-primary" href="#/topics">同材五问 · 地方专题 →</a></div>
     </div>
     <div class="tabs rise rise-1" id="essayTabs">
       ${Object.entries(k).map(([key, v]) =>

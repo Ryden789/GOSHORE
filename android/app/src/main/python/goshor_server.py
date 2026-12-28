@@ -16,7 +16,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, variant, wordfill, xingce_notes, zy_notes
+from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, topics_service, variant, wordfill, xingce_notes, zy_notes
 
 # 运行路径（Java 注入）
 _DB_PATH: Path = Path("")
@@ -1252,6 +1252,36 @@ class _Handler(BaseHTTPRequestHandler):
                         self._err(404, "失分点不存在")
                     else:
                         self._json(it)
+            elif path == "/api/topics":
+                self._json(topics_service.topic_list(_mobile_load_settings()))
+            elif path == "/api/topics/history":
+                try:
+                    lim = int(q("limit", "50") or 50)
+                except ValueError:
+                    lim = 50
+                self._json(topics_service.topic_history(
+                    q("task_id"), q("topic_id"), lim))
+            elif path.startswith("/api/topics/grades/"):
+                try:
+                    gid = int(path.rsplit("/", 1)[1])
+                except ValueError:
+                    self._err(404)
+                else:
+                    out = topics_service.grade_detail(gid)
+                    if not out:
+                        self._err(404, "批改记录不存在")
+                    else:
+                        self._json(out)
+            elif path.startswith("/api/topics/drafts/"):
+                tid = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                self._json(topics_service.get_draft(tid))
+            elif path.startswith("/api/topics/"):
+                tid = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                out = topics_service.topic_detail(tid, _mobile_load_settings())
+                if not out:
+                    self._err(404, "专题不存在")
+                else:
+                    self._json(out)
             elif path == "/api/essay/questions":
                 self._json({"items": [
                     {"id": q["id"], "exam": q.get("exam", ""),
@@ -1587,6 +1617,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"ok": ok, "summary": db.study_plan_summary(today)})
             elif path == "/api/interview/grade":
                 self._interview_grade(b)
+            elif path == "/api/topics/drafts":
+                with _lock:
+                    res = topics_service.save_draft(b)
+                self._json(res)
+            elif path == "/api/topics/grade":
+                with _lock:
+                    res = topics_service.grade_topic(b)
+                self._json(res)
+            elif path == "/api/topics/verify-evidence":
+                self._json(topics_service.verify_evidence(b))
             elif path == "/api/essay/grade":
                 self._essay_grade(b)
             elif path == "/api/essay/self-grade":
@@ -2233,7 +2273,9 @@ class _Handler(BaseHTTPRequestHandler):
         lines += ["", "## 评分细则（对照用）", rub["rubric"]]
         result = "\n".join(lines)
         with _lock:
-            gid = db.save_essay_grade(category, question, answer, total, result)
+            gid = db.save_essay_grade(
+                category, question, answer, total, result, score=score,
+                source="self_eval")
         return {"ok": True, "id": gid, "score": score,
                 "total": total, "result": result}
 
@@ -2299,13 +2341,16 @@ class _Handler(BaseHTTPRequestHandler):
                     0.0, min(float(total), float(parsed.get("score") or 0)))
                 essay_rubric.enrich_dims(parsed, category, total)
                 md_text = essay_rubric.render_grade_markdown(parsed, total)
+                src = ("user" if (b.get("reference") or "").strip()
+                       else ("exam_bank" if rubric_cached else "ai_generated"))
                 with _lock:
                     gid = db.save_essay_grade(
                         category, question, answer, total, md_text,
                         score=parsed["score"], level=parsed.get("level", ""),
                         points_json=json.dumps(parsed["points"], ensure_ascii=False),
                         dims_json=json.dumps(parsed["dims"], ensure_ascii=False),
-                        rewrite_json=json.dumps(parsed["rewrite"], ensure_ascii=False))
+                        rewrite_json=json.dumps(parsed["rewrite"], ensure_ascii=False),
+                        source=src)
                     # 与桌面端同口径：失分点入复习队列；入队失败不影响本次批改返回
                     try:
                         db.record_essay_weak_points(
@@ -2316,9 +2361,11 @@ class _Handler(BaseHTTPRequestHandler):
                                  "rubric_cached": bool(rubric_cached)}
                 yield "saved", str(gid)
             elif raw:
+                src = ("user" if (b.get("reference") or "").strip()
+                       else ("exam_bank" if rubric_cached else "ai_generated"))
                 with _lock:
                     gid = db.save_essay_grade(
-                        category, question, answer, total, raw)
+                        category, question, answer, total, raw, source=src)
                 yield "fallback", raw
                 yield "saved", str(gid)
             else:

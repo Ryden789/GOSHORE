@@ -1,0 +1,7 @@
+﻿== node --check ==
+app.js: 0 
+m.js: 0 
+== py_compile ==
+py_compile: 0 
+== ruff ==
+ruff: 0 All checks passed!

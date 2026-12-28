@@ -2619,10 +2619,10 @@ def check_browser():
             pd.goto(BASE + "/index.html#/paper", wait_until="domcontentloaded", timeout=30000)
             pd.wait_for_selector("#examSel", timeout=20000)
             pd.wait_for_function(
-                "() => [...document.querySelectorAll('#examSel option')].length > 0", timeout=12000)
+                "() => [...document.querySelectorAll('#examSel option')].some(o => o.value)", timeout=12000)
             pd.evaluate("""() => {
               const s = document.getElementById('examSel');
-              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options[0];
+              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options.find(x => x.value) || s.options[0];
               s.value = o.value; s.dispatchEvent(new Event('change'));
             }""")
             stage = "desktop-preview"
@@ -2637,7 +2637,8 @@ def check_browser():
                     "() => { const m = document.getElementById('reserveMsg');"
                     " const l = document.getElementById('reserveList');"
                     " return !!m && m.textContent.includes('已留作模考')"
-                    " && !!l && l.textContent.includes('国家公务员'); }", timeout=10000)
+                    " && !!l && l.textContent.includes('有效') && l.textContent.includes('解除'); }",
+                    timeout=10000)
                 pd.wait_for_function(
                     "() => { const e = document.getElementById('examPreview');"
                     " return !!e && e.textContent.includes('已留卷'); }", timeout=10000)
@@ -2686,10 +2687,10 @@ def check_browser():
             pd.evaluate("location.hash = '#/paper'")
             pd.wait_for_selector("#examSel", timeout=12000)
             pd.wait_for_function(
-                "() => [...document.querySelectorAll('#examSel option')].length > 0", timeout=10000)
+                "() => [...document.querySelectorAll('#examSel option')].some(o => o.value)", timeout=10000)
             pd.evaluate("""() => {
               const s = document.getElementById('examSel');
-              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options[0];
+              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options.find(x => x.value) || s.options[0];
               s.value = o.value; s.dispatchEvent(new Event('change'));
             }""")
             stage = "desktop-release-show"
@@ -2713,7 +2714,7 @@ def check_browser():
             stage = "desktop-release-list"
             pd.wait_for_function(
                 "() => { const l = document.getElementById('reserveList');"
-                " return !!l && !l.textContent.includes('国家公务员'); }", timeout=10000)
+                " return !!l && !l.textContent.includes('有效'); }", timeout=10000)
             pd.close()
 
             # 4) 手机端：留卷/列表解除/搜题保护提示
@@ -2733,10 +2734,10 @@ def check_browser():
             pm.select_option("#mCatYear", "2026")
             pm.select_option("#mCatPaper", "city")
             pm.wait_for_function(
-                "() => [...document.querySelectorAll('#examSel option')].length > 0", timeout=12000)
+                "() => [...document.querySelectorAll('#examSel option')].some(o => o.value)", timeout=12000)
             pm.evaluate("""() => {
               const s = document.getElementById('examSel');
-              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options[0];
+              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options.find(x => x.value) || s.options[0];
               s.value = o.value; s.dispatchEvent(new Event('change'));
             }""")
             stage = "mobile-preview"
@@ -2750,7 +2751,7 @@ def check_browser():
             pm.locator(".m-reserve-release").first.click()
             pm.wait_for_function(
                 "() => { const l = document.getElementById('reserveList');"
-                " return !!l && !l.textContent.includes('国家公务员'); }", timeout=10000)
+                " return !!l && !l.textContent.includes('有效'); }", timeout=10000)
             pm.wait_for_function(
                 "() => { const e = document.getElementById('examPreview');"
                 " return !!e && !e.textContent.includes('已留卷'); }", timeout=10000)
@@ -2804,6 +2805,230 @@ def check_browser():
                    "首答报告、双端留卷管理与搜题/详情保护提示均通过")
         except Exception as e:
             record(False, RES_NAME, f"异常[{stage}]：{e}")
+
+        # ============================================================
+        # EXAM-P1-001：地方专题 / 证据对照 / 补写复核 / 失分追溯
+        # ============================================================
+        TOPIC_NAME = "EXAM-P1-001 同材五问与申论证据对照"
+        problems = []
+        stage = "init"
+        try:
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "guokao", "secondary": "neimenggu",
+                "papers": {"guokao": "city", "neimenggu": "county"}}})
+            E_ORIG = ("下周起试行四周。请于周一 18 时前在小程序报量。"
+                      "周二到村务栏查看清运时间地点，漏收请找嘎查联络员登记，车队核实后答复。")
+            E_REV = ("下周起试行四周。请于周一 18 时前在小程序报量，操作不便可请嘎查联络员代报。"
+                     "周二到村务栏查看清运时间地点，漏收请找嘎查联络员登记，车队核实后答复。")
+            # 1) 接口：目录/排序/草稿/批改/幂等/修订/待核/自评/历史/失分追溯
+            code, tl = http_get("/api/topics")
+            if code != 200 or len(tl.get("topics") or []) != 3:
+                problems.append(f"专题目录异常：HTTP {code} topics={len(tl.get('topics') or [])}")
+            waste = next((t for t in (tl.get("topics") or []) if t.get("id") == "rural_waste"), {})
+            wtasks = [k.get("id") for k in (waste.get("tasks") or [])]
+            if wtasks[:2] != ["waste-B", "waste-E"]:
+                problems.append(f"主攻/第二目标排序异常：{wtasks}")
+            code, d1 = http_post("/api/topics/drafts", {
+                "task_id": "waste-B", "content": "国考地市半篇", "cursor_pos": 4,
+                "selected_paragraph": "p2", "scroll": {"material": 180}})
+            code, d2 = http_post("/api/topics/drafts", {
+                "task_id": "waste-E", "content": "区考旗县半篇", "cursor_pos": 3,
+                "selected_paragraph": "p3", "scroll": {"material": 320}})
+            code, g1 = http_get("/api/topics/drafts/waste-B")
+            code, g2 = http_get("/api/topics/drafts/waste-E")
+            if (not d1.get("ok") or not d2.get("ok")
+                    or g1.get("draft", {}).get("content") != "国考地市半篇"
+                    or g1.get("draft", {}).get("cursor_pos") != 4
+                    or g2.get("draft", {}).get("selected_paragraph") != "p3"):
+                problems.append(f"双角色草稿恢复异常：{g1.get('draft')} / {g2.get('draft')}")
+            code, r1 = http_post("/api/topics/grade", {
+                "task_id": "waste-E", "answer": E_ORIG, "submission_id": "e2e-p1-orig"})
+            code, r1b = http_post("/api/topics/grade", {
+                "task_id": "waste-E", "answer": E_ORIG, "submission_id": "e2e-p1-orig"})
+            if (not r1.get("ok") or r1.get("score") != 7.0
+                    or not r1b.get("replayed") or r1b.get("grade_id") != r1.get("grade_id")):
+                problems.append(f"E 题原答/幂等异常：{r1.get('score')} / replayed={r1b.get('replayed')}")
+            code, r2 = http_post("/api/topics/grade", {
+                "task_id": "waste-E", "answer": E_REV, "submission_id": "e2e-p1-rev",
+                "parent_submission_id": "e2e-p1-orig", "revised_item_id": "E2"})
+            if (not r2.get("ok") or r2.get("score") != 8.5
+                    or r2.get("review_scope") != "item" or r2.get("parent_submission_id") != "e2e-p1-orig"):
+                problems.append(f"补写修订异常：{r2.get('score')} scope={r2.get('review_scope')}")
+            code, pend = http_post("/api/topics/grade", {
+                "task_id": "waste-E", "answer": E_ORIG, "submission_id": "e2e-p1-pend",
+                "evidence_quotes": {"E2": "材料外编造引文：所有牧户每天上报"}})
+            pim = {i.get("item_id"): i for i in (pend.get("items") or [])}
+            if (not pend.get("ok") or pend.get("pending_full") != 3.0
+                    or pim.get("E2", {}).get("status") != "待核"
+                    or not pim.get("E2", {}).get("proposed_quote")):
+                problems.append(f"材料外引文待核异常：{pend.get('pending_full')} / {pim.get('E2', {}).get('status')}")
+            code, selfr = http_post("/api/topics/grade", {
+                "task_id": "waste-E", "answer": E_ORIG, "submission_id": "e2e-p1-self",
+                "mode": "self_eval",
+                "self_items": {"E1": "命中", "E2": "部分命中", "E3": "缺失", "E4": "命中"}})
+            if (not selfr.get("ok") or selfr.get("source_label") != "离线清单自评"
+                    or selfr.get("score") != 5.5):
+                problems.append(f"离线自评异常：{selfr.get('source_label')} / {selfr.get('score')}")
+            code, hist = http_get("/api/topics/history?task_id=waste-E")
+            if code != 200 or int(hist.get("total") or 0) < 4:
+                problems.append(f"专题历史异常：{hist.get('total')}")
+            code, weak = http_get("/api/essay/weak?category=sl_yingyongwen")
+            witem = next((w for w in (weak.get("items") or [])
+                          if w.get("point_name") == "截止时间和双渠道"), None)
+            if not witem:
+                problems.append("失分队列未记录 E 题失分点")
+            else:
+                code, wd = http_get("/api/essay/weak/" + str(witem.get("id")))
+                if (wd.get("capability") != "办理渠道" or not wd.get("occurrences")
+                        or len(wd.get("rewrite_versions") or []) < 2
+                        or not wd.get("retest_tasks")):
+                    problems.append(f"失分追溯字段不完整：cap={wd.get('capability')} "
+                                    f"occ={len(wd.get('occurrences') or [])} "
+                                    f"ver={len(wd.get('rewrite_versions') or [])} "
+                                    f"retest={len(wd.get('retest_tasks') or [])}")
+
+            # 2) 桌面端：专题入口/材料与作答/7→8.5/待核/自评/草稿切换恢复
+            stage = "desktop-open"
+            pd = browser.new_page(viewport={"width": 1440, "height": 900})
+            watch(pd)
+            pd.add_init_script(INIT_JS)
+            pd.goto(BASE + "/index.html#/essay", wait_until="domcontentloaded", timeout=30000)
+            pd.wait_for_selector("a[href='#/topics']", timeout=12000)
+            pd.locator("a[href='#/topics']").first.click()
+            pd.wait_for_selector(".panel", timeout=12000)
+            pd.wait_for_function(
+                "() => (document.body.innerText || '').includes('同材五问') && (document.body.innerText || '').includes('农村牧区')",
+                timeout=12000)
+            stage = "desktop-workspace"
+            pd.evaluate("location.hash = '#/topics/waste-E'")
+            pd.wait_for_selector("#topicAnswer", timeout=12000)
+            pd.wait_for_function(
+                "() => (document.querySelector('#topicMaterial') || {}).innerText?.includes('每周一')",
+                timeout=10000)
+            pd.fill("#topicAnswer", E_ORIG)
+            pd.locator("#topicGrade").click()
+            pd.wait_for_function(
+                "() => { const r = document.getElementById('topicResult');"
+                " return !!r && r.innerText.includes('7/10') && r.innerText.includes('原创清单 v1'); }",
+                timeout=15000)
+            stage = "desktop-rewrite"
+            pd.locator(".topic-rewrite[data-item='E2']").first.click()
+            pd.wait_for_selector("#topicRewriteText", timeout=8000)
+            pd.fill("#topicRewriteText", E_REV)
+            pd.locator("#topicRewriteSubmit").click()
+            pd.wait_for_function(
+                "() => { const r = document.getElementById('topicResult');"
+                " return !!r && r.innerText.includes('8.5/10') && r.innerText.includes('仅复核受影响项'); }",
+                timeout=15000)
+            if "1.5" not in pd.locator("#topicResult .topic-item[data-item='E3']").inner_text():
+                problems.append("桌面补写结果未保留其他评分项 E3 的 1.5 分")
+            stage = "desktop-pending"
+            # 通过接口造一条待核记录，再从历史回放查看
+            code, pend2 = http_post("/api/topics/grade", {
+                "task_id": "waste-E", "answer": E_ORIG, "submission_id": "e2e-p1-pend-ui",
+                "evidence_quotes": {"E2": "材料外编造引文：所有牧户每天上报"}})
+            pd.evaluate("location.reload()")
+            pd.wait_for_selector("#topicAnswer", timeout=15000)
+            pd.wait_for_function(
+                "() => { const h = document.getElementById('topicHistory');"
+                " return !!h && h.innerText.includes('待核'); }", timeout=12000)
+            pd.locator("#topicHistory .topic-hist").first.click()
+            pd.wait_for_function(
+                "() => { const r = document.getElementById('topicResult');"
+                " return !!r && r.innerText.includes('待核') && r.innerText.includes('模型原引文'); }",
+                timeout=12000)
+            stage = "desktop-self"
+            pd.locator("#topicSelfEval").click()
+            pd.wait_for_selector("#topicSelfSubmit", timeout=8000)
+            pd.locator("#topicSelfSubmit").click()
+            pd.wait_for_function(
+                "() => { const r = document.getElementById('topicResult');"
+                " return !!r && r.innerText.includes('离线清单自评'); }", timeout=12000)
+            stage = "desktop-draft-switch"
+            pd.evaluate("location.hash = '#/topics/waste-B'")
+            pd.wait_for_selector("#topicAnswer", timeout=12000)
+            pd.fill("#topicAnswer", "桌面国考地市半篇草稿")
+            pd.wait_for_timeout(900)
+            pd.locator("#topicTaskTabs a[href='#/topics/waste-E']").click()
+            pd.wait_for_selector("#topicAnswer", timeout=12000)
+            pd.wait_for_function(
+                "() => { const a = document.getElementById('topicAnswer');"
+                " return !!a && a.value.includes('操作不便可请嘎查联络员代报'); }",
+                timeout=10000)
+            pd.locator("#topicTaskTabs a[href='#/topics/waste-B']").click()
+            pd.wait_for_function(
+                "() => document.getElementById('topicAnswer') && document.getElementById('topicAnswer').value === '桌面国考地市半篇草稿'",
+                timeout=10000)
+            pd.close()
+
+            # 3) 手机端：入口/作答/补写/回材料/自评/草稿切换恢复
+            stage = "mobile-open"
+            pm = browser.new_page(viewport={"width": 390, "height": 844})
+            watch(pm)
+            pm.add_init_script(INIT_JS)
+            pm.goto(BASE + "/m/#/essay", wait_until="domcontentloaded", timeout=30000)
+            pm.wait_for_selector("a[href='#/topics']", timeout=15000)
+            pm.locator("a[href='#/topics']").first.click()
+            pm.wait_for_function(
+                "() => (document.body.innerText || '').includes('同材五问') && (document.body.innerText || '').includes('农村牧区')",
+                timeout=12000)
+            stage = "mobile-workspace"
+            pm.evaluate("location.hash = '#/topics/waste-E'")
+            pm.wait_for_selector("#mTopicAnswer", timeout=12000)
+            pm.fill("#mTopicAnswer", E_ORIG)
+            pm.locator("#mTopicGrade").click()
+            pm.wait_for_function(
+                "() => { const r = document.getElementById('mTopicResult');"
+                " return !!r && r.innerText.includes('7/10') && r.innerText.includes('原创清单 v1'); }",
+                timeout=15000)
+            stage = "mobile-goto-material"
+            pm.locator(".m-topic-goto-para").first.click()
+            pm.wait_for_function(
+                "() => { const m = document.getElementById('mTopicMaterialPanel');"
+                " return !!m && m.style.display !== 'none' && !!m.querySelector('.m-topic-para.active'); }",
+                timeout=10000)
+            pm.locator("#mTopicTabs .tab-chip[data-tab='result']").click()
+            stage = "mobile-rewrite"
+            pm.locator(".m-topic-rewrite[data-item='E2']").first.click()
+            pm.wait_for_selector("#mTopicRewriteText", timeout=8000)
+            pm.fill("#mTopicRewriteText", E_REV)
+            pm.locator("#mTopicRewriteSubmit").click()
+            pm.wait_for_function(
+                "() => { const r = document.getElementById('mTopicResult');"
+                " return !!r && r.innerText.includes('8.5/10'); }", timeout=15000)
+            stage = "mobile-self"
+            pm.locator("#mTopicTabs .tab-chip[data-tab='answer']").click()
+            pm.locator("#mTopicSelfEval").click()
+            pm.wait_for_selector("#mTopicSelfSubmit", timeout=8000)
+            pm.locator("#mTopicSelfSubmit").click()
+            pm.wait_for_function(
+                "() => { const r = document.getElementById('mTopicResult');"
+                " return !!r && r.innerText.includes('离线清单自评'); }", timeout=12000)
+            stage = "mobile-draft-switch"
+            pm.locator("#mTopicTabs .tab-chip[data-tab='answer']").click()
+            pm.fill("#mTopicAnswer", "手机区考旗县半篇草稿")
+            pm.wait_for_timeout(900)
+            pm.locator("#mTopicTasks a[href='#/topics/waste-B']").click()
+            pm.wait_for_selector("#mTopicAnswer", timeout=12000)
+            pm.fill("#mTopicAnswer", "手机国考地市半篇草稿")
+            pm.wait_for_timeout(900)
+            pm.locator("#mTopicTasks a[href='#/topics/waste-E']").click()
+            pm.wait_for_function(
+                "() => document.getElementById('mTopicAnswer') && document.getElementById('mTopicAnswer').value === '手机区考旗县半篇草稿'",
+                timeout=10000)
+            pm.close()
+            if errs:
+                problems.append("页面 JS 错误：" + "；".join(errs[:3]))
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "shiye_c", "secondary": "",
+                "papers": {"shiye_c": "c"}, "years": {"shiye_c": "2026"}}})
+            record(not problems, TOPIC_NAME,
+                   "；".join(problems[:6]) if problems else
+                   "三专题目录与主攻/第二目标排序、双角色草稿与光标恢复、E 题 7→8.5 局部补写、"
+                   "材料外引文待核、离线自评来源、幂等提交、失分能力/原题/补写版本/复测追溯、"
+                   "桌面与手机入口及工作区闭环均通过")
+        except Exception as e:
+            record(False, TOPIC_NAME, f"异常[{stage}]：{e}")
 
         browser.close()
 

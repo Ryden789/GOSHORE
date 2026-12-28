@@ -1492,3 +1492,11 @@ mark.nx-hit { background:rgba(176,124,36,.3); color:inherit; padding:0 1px; bord
 .quick-pick-item:hover { border-color: var(--cinnabar); }
 .quick-pick-item b { display: block; font-size: calc(13px * var(--fs)); color: var(--ink); }
 .quick-pick-item small { display: block; margin-top: 2px; color: var(--ink-3); font-size: calc(11.5px * var(--fs)); }
+
+/* ===== 同材五问 · 地方专题工作区（EXAM-P1-001） ===== */
+.topic-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.topic-para { padding: 8px 10px; border: 1px solid transparent; border-radius: 8px; transition: background .15s ease, border-color .15s ease; }
+.topic-para:hover { background: var(--surface-2); }
+.topic-para.active { background: var(--amber-soft); border-color: var(--amber); }
+.topic-item { background: var(--panel) !important; }
+@media (max-width: 960px) { .topic-grid { grid-template-columns: 1fr; } .topic-grid > #topicMaterial { position: static !important; max-height: 46vh !important; } }

@@ -1,0 +1,112 @@
+﻿================================================================
+  启动 goshor_server 子进程（共享库硬链接入临时目录）
+================================================================
+  端口 63741，个人数据目录 D:\GOSHORE\scripts\_e2e_tmp
+================================================================
+  HTTP 冒烟：游客/登录/备份导出
+================================================================
+[PASS] HTTP 初始为游客 — me={'uid': 0, 'username': None, 'isGuest': True}
+[PASS] HTTP 注册新账号 — uid=1
+[PASS] HTTP 登出回游客
+[PASS] HTTP 错误密码拒绝登录 — 状态码 400
+[PASS] HTTP 正确密码登录 — uid=1
+[PASS] HTTP 备份导出 — goshore_backup_20261228_1958.zip 418495B
+================================================================
+  Playwright 无头浏览器：路由/动画/做题流
+================================================================
+[PASS] 新账号首页出现每日开门卡 — #dailyGo 可见=True，DAILY_DONE=False
+[PASS] 新手引导：蒙层可开可翻步，跳过即持久化 — seed=True，首步=欢迎使用上岸自习室，标记=True
+[PASS] WARMUP-OPT 未完成每日一题也可直达 #/practice，无拦截弹窗 — hash=#/practice，#pGo=True，弹窗=False
+[PASS] WARMUP-OPT 首页保留每日一题与跳过入口 — #dailyGo=1，#dailySkip=1
+[PASS] 每日一题完成并出结算页 — 结算 0 / 1
+[PASS] 开门后 DAILY_DONE=true
+[PASS] N3 倒计时：设置日期后首页出现横幅 — countdown cd-soon · 5 天后考试 2027-01-02 · 先完成今日任务 今日任务
+[PASS] N3 倒计时：清除日期后横幅消失 — 剩余 .countdown 数量=0
+[PASS] N2 提醒：设置页开关/时间/planOnly 可保存 — 状态：已保存，通知被拒绝，请在浏览器地址栏左侧允许通知
+[PASS] N2 提醒：偏好已持久化到 /api/settings — HTTP 200 · {'reminder_on': True, 'reminder_time': '07:30', 'reminder_plan_only': True}
+[PASS] N2 提醒：本地镜像 + 网页版轮询已启动 — mirror="{\"on\":true,\"time\":\"07:30\",\"planOnly\":true}" timer=True
+[PASS] N2 提醒：关闭后状态与服务端同步 — 状态='已关闭学习提醒' reminder_on=False
+[PASS] N1 续做：首页出现「继续上次」卡片 — 继续上次练习 《E2E 真题卷》已答 1/3 · 还剩 2 题 继续 放弃这套
+[PASS] N1 续做：继续后还原题号/已答态/解析 — 第 1 / 3 题 · 选项 4 个
+[PASS] N1 续做：已答题重复点击不重复计入 — 前=[{"sel": "A", "ms": 1200, "marked": true, "correct": false}]
+[PASS] N1 续做：答题后进度自动回写服务端 — answers[1].sel='A' cur=1
+[PASS] N1 续做：退出后首页卡片进度已更新 — 继续上次练习 《E2E 真题卷》已答 2/3 · 还剩 1 题 继续 放弃这套
+[PASS] N1 续做：放弃后卡片消失且服务端草稿清空 — 卡片=0 items=[]
+[PASS] N1 续做：过期考场草稿继续即直接结算 — 结算='0 / 1' 剩余草稿=[]
+[PASS] N5 夜间模式（移动）：三态切换 / 暗底生效 / 刷新保持 — dark → light，夜间底色 rgb(32, 29, 24)
+[PASS] N4 字号（移动）：四档切换 + 非设置页真实文字同步缩放 — 首页中位 10.5→16.88（×1.61）、题库中位 12.18→19.57（×1.61），溢出 0px
+[PASS] G2 每日目标（移动）：目标落盘 + 进度环渲染 + 归零隐藏 — 完成度 100% · 题量 3/1 · 连续达标 1 天
+[PASS] G6 搜题历史（移动）：记录 / 点击再搜 / 清空 — 记录 1 条，点击再搜 '找到 68811 条结果'
+[PASS] G3 题目笔记（移动）：写/落盘/集中浏览/删除 — 题 55712，列表 1 条
+[PASS] G4 单手翻题（移动）：底部操作条 + 左右滑动 — 1 / 10 → 2 / 10 → 3 / 10
+  路由清单（43 个）：training review-center knowledge reports manage summary home practice review me login register all report time speed wordfill essay topics wenxian zy-notes xc-notes sl-notes kb argument argument-quiz ai-ask shizheng grade cards search doubts notes mydocs mastery plan interview guide help share import settings history
+[PASS] 路由 #/training — 动画 1 次，签名 #/training|1|72232
+[PASS] 路由 #/review-center — 动画 1 次，签名 #/review-center|2|2954
+[PASS] 路由 #/knowledge — 动画 1 次，签名 #/knowledge|3|2678
+[PASS] 路由 #/reports — 动画 1 次，签名 #/reports|3|1893
+[PASS] 路由 #/manage — 动画 1 次，签名 #/manage|3|1932
+[PASS] 路由 #/summary — 动画 1 次，签名 #/summary|9|7661
+[PASS] 路由 #/home — 动画 1 次，签名 #/home|1|8268
+[PASS] 路由 #/practice — 动画 1 次，签名 #/practice|8|67754
+[PASS] 路由 #/review — 动画 1 次，签名 #/review|2|711
+[PASS] 路由 #/me — 动画 1 次，签名 #/me|7|3320
+[PASS] 路由 #/login — 动画 1 次，签名 #/login|1|1713
+[PASS] 路由 #/register — 动画 1 次，签名 #/register|1|955
+[PASS] 路由 #/all — 动画 1 次，签名 #/all|22|19725
+[PASS] 路由 #/report — 动画 1 次，签名 #/report|3|1092
+[PASS] 路由 #/time — 动画 1 次，签名 #/time|5|1894
+[PASS] 路由 #/speed — 动画 1 次，签名 #/speed|2|1551
+[PASS] 路由 #/wordfill — 动画 1 次，签名 #/wordfill|2|1082
+[PASS] 路由 #/essay — 动画 1 次，签名 #/essay|3|4620
+[PASS] 路由 #/topics — 动画 1 次，签名 #/topics|5|2004
+[PASS] 路由 #/wenxian — 动画 1 次，签名 #/wenxian|4|1864
+[PASS] 路由 #/zy-notes — 动画 1 次，签名 #/zy-notes|3|197489
+[PASS] 路由 #/xc-notes — 动画 1 次，签名 #/xc-notes|5|15594
+[PASS] 路由 #/sl-notes — 动画 1 次，签名 #/sl-notes|5|15415
+[PASS] 路由 #/kb — 动画 1 次，签名 #/kb|4|16859
+[PASS] 路由 #/argument — 动画 1 次，签名 #/argument|8|2640
+[PASS] 路由 #/argument-quiz — 动画 1 次，签名 #/argument-quiz|1|1870
+[PASS] 路由 #/ai-ask — 动画 1 次，签名 #/ai-ask|1|3657
+[PASS] 路由 #/shizheng — 动画 1 次，签名 #/shizheng|2|23874
+[PASS] 路由 #/grade — 动画 1 次，签名 #/grade|5|4069
+[PASS] 路由 #/cards — 动画 1 次，签名 #/cards|2|452
+[PASS] 路由 #/search — 动画 1 次，签名 #/search|4|10330
+[PASS] 路由 #/doubts — 动画 1 次，签名 #/doubts|1|517
+[PASS] 路由 #/notes — 动画 1 次，签名 #/notes|2|205
+[PASS] 路由 #/mydocs — 动画 1 次，签名 #/mydocs|2|339
+[PASS] 路由 #/mastery — 动画 1 次，签名 #/mastery|2|148
+[PASS] 路由 #/plan — 动画 1 次，签名 #/plan|4|4945
+[PASS] 路由 #/interview — 动画 1 次，签名 #/interview|6|4158
+[PASS] 路由 #/guide — 动画 1 次，签名 #/guide|1|30
+[PASS] 路由 #/help — 动画 1 次，签名 #/help|3|901
+[PASS] 路由 #/share — 动画 1 次，签名 #/share|3|1337
+[PASS] 路由 #/import — 动画 1 次，签名 #/import|3|2924
+[PASS] 路由 #/settings — 动画 1 次，签名 #/settings|7|10714
+[PASS] 路由 #/history — 动画 1 次，签名 #/history|3|903
+[PASS] N4 字号：全路由 × 特大档零横向溢出 — 43 个路由全部无横向溢出
+[PASS] UX-06 小屏：320px × 全路由零横向溢出 — 43 个路由在 320px 下均无横向溢出
+[PASS] 做题流闭环：组卷→判分→跳过→结算 — 结算 0 / 3，跳过 2，正确率 0%
+[PASS] N1 续做（桌面）：答题后自动落草稿 — answers[0]=[{"sel": "A", "ms": 107, "marked": false, "correct": false}]
+[PASS] N1 续做（桌面）：切页时 route() 强制落盘草稿 — answers[1].sel='A' cur=1
+[PASS] N1 续做（桌面）：resumeScope 还原题号与已答态 — 第 2 / 3 题 · 图形推理 · 选项 4 个
+[PASS] N5 夜间模式（桌面）：三态切换 / 暗底生效 — dark(rgb(32, 29, 24)) → light(rgb(246, 241, 231))
+[PASS] N4 字号（桌面）：四档切换 + 首页真实文字同步缩放 — 首页中位 10.92→17.55（×1.61）
+[PASS] G2 每日目标（桌面）：进度环渲染 + 归零隐藏 — 目标生效并可按 0 关闭
+[PASS] G6 搜题历史（桌面）：记录 / 点击再搜 / 清空 — 记录 1 条，再搜 '找到 68811 条结果'
+[PASS] G3 题目笔记（桌面）：写/落盘/集中浏览 — 题 75，列表 1 条
+[PASS] G4 单手翻题（桌面）：滑动翻题 — 第 1 / 3 题 · 图形推理 / 数量规律-部分数（黑白球连通区域数做和） → 第 2 / 3 题 · 图形推理 / 数量规律-面数量细化（三角形面个数递增）
+[PASS] A11Y-01 桌面：搜题结果/首页统计卡为原生 <a> 且 Enter 可激活 — 搜题首行 → #/doc/75，统计卡 2 张
+[PASS] A11Y-01 移动：搜题结果/掌握度行为原生 <button> 且 Enter 可激活 — 搜题首行 Enter → 做题中；掌握度 60 行
+[PASS] PAGE-02 移动设置分区导航：320px/特大字号下 6 个分区全可见且不横滚 — 6 个分区 ≤2 行、零横滚；末项定位 top=308（吸顶 64）
+[PASS] CHIP-HEAT 移动组卷：模块 chip 选中态唯一，热力色不冒充选中 — 8 个 chip，选中唯一（['rgb(140, 43, 33)']），热力圆点 1 个
+[PASS] HOME-CTA 双端首页主操作：五态优先级、文案与首屏位置 — 移动 390×844 / 桌面 1440×900 五态文案与顺序一致；点击进入对应任务；跳过热身生效
+[PASS] PRACTICE-CENTER 手机练习中心：首屏快速练习/真题套卷 + 自定义组卷 — 390×844 首屏双入口可见；快速练习默认参数一致；自定义/无结果/真题套卷/320px 特大字号通过
+[PASS] REVIEW-CENTER 双端复习巩固：今日到期三类队列、去重、空态与失败重试 — 双端三类数量/入口/去重/空态/重试通过；真实数量 ['0', '0', '0'] 一致，返回后刷新
+[PASS] HINT-FOCUS 速记条入答题场景 + 关闭焦点恢复 + 游客条避让 — 首页不显示速记条；答题场景出现；原生按钮 Enter 可关且焦点回 #view；游客条避让
+[PASS] ENC-001 入口渲染模式：桌面 / 与移动 /m/ 均为 CSS1Compat + html doctype — 桌面 / 与移动 /m/ 均为 CSS1Compat，doctype=html
+[PASS] ENC-002 旧缓存升级：旧版本壳缓存被清理，CSS/JS 正常加载 — 旧缓存已清理，当前缓存 ['goshore-20261228-sl30-shell']，CSS/JS 200，样式表 2 个
+[PASS] EXAM-P0 双目标：首页目标条与切换、卷目筛选、模板入口与实际卷一致 — 目标目录/筛选/模板接口通过；桌面与手机目标条位置/切换/持久化、卷目筛选、模板入口与实际卷一致
+[PASS] EXAM-P0-002 个人留卷与首答报告 — 留卷唯一/幂等/版本、预览与空池留卷原因、模板缺口、开卷快照、交卷幂等/三态/自动解除、首答报告、双端留卷管理与搜题/详情保护提示均通过
+[PASS] EXAM-P1-001 同材五问与申论证据对照 — 三专题目录与主攻/第二目标排序、双角色草稿与光标恢复、E 题 7→8.5 局部补写、材料外引文待核、离线自评来源、幂等提交、失分能力/原题/补写版本/复测追溯、桌面与手机入口及工作区闭环均通过
+================================================================
+  E2E 全部通过

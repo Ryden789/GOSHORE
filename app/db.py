@@ -223,6 +223,19 @@ CREATE TABLE IF NOT EXISTS essay_grades (
     total_score INTEGER DEFAULT 0,
     result TEXT DEFAULT '',
     score REAL DEFAULT 0,
+    level TEXT DEFAULT '',
+    task_id TEXT DEFAULT '',
+    topic_id TEXT DEFAULT '',
+    material_id TEXT DEFAULT '',
+    material_version INTEGER DEFAULT 0,
+    checklist_version INTEGER DEFAULT 0,
+    submission_id TEXT DEFAULT '',
+    source TEXT DEFAULT '',
+    snapshot_json TEXT DEFAULT '',
+    parent_submission_id TEXT DEFAULT '',
+    revised_item_id TEXT DEFAULT '',
+    hint_used INTEGER DEFAULT 0,
+    review_scope TEXT DEFAULT '',
     created_at REAL
 );
 
@@ -246,6 +259,11 @@ CREATE TABLE IF NOT EXISTS essay_weak_points (
     last_result TEXT DEFAULT '',
     last_review_at REAL DEFAULT 0,
     review_count INTEGER DEFAULT 0,
+    task_id TEXT DEFAULT '',
+    topic_id TEXT DEFAULT '',
+    material_id TEXT DEFAULT '',
+    point_id TEXT DEFAULT '',
+    capability TEXT DEFAULT '',
     UNIQUE(category, point_name)
 );
 
@@ -255,7 +273,48 @@ CREATE TABLE IF NOT EXISTS essay_weak_events (
     category TEXT NOT NULL,
     point_name TEXT NOT NULL,
     created_at REAL,
+    task_id TEXT DEFAULT '',
+    topic_id TEXT DEFAULT '',
+    material_id TEXT DEFAULT '',
+    point_id TEXT DEFAULT '',
+    capability TEXT DEFAULT '',
+    status TEXT DEFAULT '',
+    score REAL DEFAULT 0,
+    full REAL DEFAULT 0,
+    evidence_json TEXT DEFAULT '',
+    submission_id TEXT DEFAULT '',
     PRIMARY KEY(grade_id, point_name)
+);
+
+-- 地方专题草稿（个人库隔离；按任务保留内容/光标/材料定位/面板）
+CREATE TABLE IF NOT EXISTS topic_drafts (
+    task_id TEXT PRIMARY KEY,
+    topic_id TEXT DEFAULT '',
+    content TEXT DEFAULT '',
+    cursor_pos INTEGER DEFAULT 0,
+    selected_paragraph TEXT DEFAULT '',
+    panel TEXT DEFAULT 'answer',
+    scroll_json TEXT DEFAULT '{}',
+    updated_at REAL DEFAULT 0
+);
+
+-- 地方专题作答版本（原始首答与补写版本各自独立保存）
+CREATE TABLE IF NOT EXISTS topic_submissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    submission_id TEXT NOT NULL UNIQUE,
+    task_id TEXT NOT NULL,
+    topic_id TEXT DEFAULT '',
+    material_id TEXT DEFAULT '',
+    material_version INTEGER DEFAULT 0,
+    checklist_version INTEGER DEFAULT 0,
+    answer TEXT DEFAULT '',
+    hint_used INTEGER DEFAULT 0,
+    mode TEXT DEFAULT 'local',
+    parent_submission_id TEXT DEFAULT '',
+    revised_item_id TEXT DEFAULT '',
+    version INTEGER DEFAULT 1,
+    grade_id INTEGER DEFAULT 0,
+    created_at REAL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS formula_rounds (
@@ -350,7 +409,7 @@ SCHEMA = SHARED_SCHEMA + PERSONAL_SCHEMA
 _QID_OF_DOC = "(SELECT qid FROM documents WHERE id=?)"
 
 # 当前 schema 版本号（每次新增迁移步骤时 +1）
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 # ---------------- 桌面端「题库 / 个人库」拆分模式 ----------------
@@ -680,7 +739,7 @@ def snapshot_to(dest: Path | str) -> None:
 
 # 个人库最新 schema 版本，必须与 `_migrate()` 最后一步写入的值一致
 # （tests/test_personal_db_init.py::test_schema_version_constant_matches_migrate 守住）。
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 _personal_init_locks: dict[str, threading.Lock] = {}
 _personal_init_guard = threading.Lock()
@@ -1586,6 +1645,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
         conn.execute(
             "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','15')"
+        )
+        conn.commit()
+
+    if v < 16:
+        # v16: EXAM-P1-001 地方专题：批改快照/任务版本、作答版本、草稿、失分能力上下文
+        _ensure_topic_columns(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','16')"
         )
         conn.commit()
 
@@ -5380,18 +5447,99 @@ def delete_ai_session(sid: int) -> bool:
 
 # ---------------- 申论/综应 批改记录 ----------------
 
-def _ensure_grade_score(conn: sqlite3.Connection) -> None:
-    """essay_grades 表补列（score / level，兼容旧库惰性迁移）。"""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(essay_grades)")}
+def _ensure_topic_columns(conn: sqlite3.Connection) -> None:
+    """EXAM-P1-001：批改快照/任务版本列、专题草稿与作答版本表（幂等）。"""
     changed = False
-    if "score" not in cols:
-        conn.execute("ALTER TABLE essay_grades ADD COLUMN score REAL DEFAULT 0")
-        changed = True
-    if "level" not in cols:
-        conn.execute("ALTER TABLE essay_grades ADD COLUMN level TEXT DEFAULT ''")
-        changed = True
+    gcols = {r[1] for r in conn.execute("PRAGMA table_info(essay_grades)")}
+    if gcols:
+        for col, ddl in (
+            ("score", "REAL DEFAULT 0"),
+            ("level", "TEXT DEFAULT ''"),
+            ("task_id", "TEXT DEFAULT ''"),
+            ("topic_id", "TEXT DEFAULT ''"),
+            ("material_id", "TEXT DEFAULT ''"),
+            ("material_version", "INTEGER DEFAULT 0"),
+            ("checklist_version", "INTEGER DEFAULT 0"),
+            ("submission_id", "TEXT DEFAULT ''"),
+            ("source", "TEXT DEFAULT ''"),
+            ("snapshot_json", "TEXT DEFAULT ''"),
+            ("parent_submission_id", "TEXT DEFAULT ''"),
+            ("revised_item_id", "TEXT DEFAULT ''"),
+            ("hint_used", "INTEGER DEFAULT 0"),
+            ("review_scope", "TEXT DEFAULT ''"),
+        ):
+            if col not in gcols:
+                conn.execute(f"ALTER TABLE essay_grades ADD COLUMN {col} {ddl}")
+                changed = True
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_essay_grade_submission"
+            " ON essay_grades(submission_id) WHERE submission_id<>''")
+    wcols = {r[1] for r in conn.execute("PRAGMA table_info(essay_weak_points)")}
+    if wcols:
+        for col, ddl in (
+            ("task_id", "TEXT DEFAULT ''"),
+            ("topic_id", "TEXT DEFAULT ''"),
+            ("material_id", "TEXT DEFAULT ''"),
+            ("point_id", "TEXT DEFAULT ''"),
+            ("capability", "TEXT DEFAULT ''"),
+        ):
+            if col not in wcols:
+                conn.execute(f"ALTER TABLE essay_weak_points ADD COLUMN {col} {ddl}")
+                changed = True
+    ecols = {r[1] for r in conn.execute("PRAGMA table_info(essay_weak_events)")}
+    if ecols:
+        for col, ddl in (
+            ("task_id", "TEXT DEFAULT ''"),
+            ("topic_id", "TEXT DEFAULT ''"),
+            ("material_id", "TEXT DEFAULT ''"),
+            ("point_id", "TEXT DEFAULT ''"),
+            ("capability", "TEXT DEFAULT ''"),
+            ("status", "TEXT DEFAULT ''"),
+            ("score", "REAL DEFAULT 0"),
+            ("full", "REAL DEFAULT 0"),
+            ("evidence_json", "TEXT DEFAULT ''"),
+            ("submission_id", "TEXT DEFAULT ''"),
+        ):
+            if col not in ecols:
+                conn.execute(f"ALTER TABLE essay_weak_events ADD COLUMN {col} {ddl}")
+                changed = True
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS topic_drafts (
+            task_id TEXT PRIMARY KEY,
+            topic_id TEXT DEFAULT '',
+            content TEXT DEFAULT '',
+            cursor_pos INTEGER DEFAULT 0,
+            selected_paragraph TEXT DEFAULT '',
+            panel TEXT DEFAULT 'answer',
+            scroll_json TEXT DEFAULT '{}',
+            updated_at REAL DEFAULT 0)""")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS topic_submissions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            submission_id TEXT NOT NULL UNIQUE,
+            task_id TEXT NOT NULL,
+            topic_id TEXT DEFAULT '',
+            material_id TEXT DEFAULT '',
+            material_version INTEGER DEFAULT 0,
+            checklist_version INTEGER DEFAULT 0,
+            answer TEXT DEFAULT '',
+            hint_used INTEGER DEFAULT 0,
+            mode TEXT DEFAULT 'local',
+            parent_submission_id TEXT DEFAULT '',
+            revised_item_id TEXT DEFAULT '',
+            version INTEGER DEFAULT 1,
+            grade_id INTEGER DEFAULT 0,
+            created_at REAL DEFAULT 0)""")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_topic_sub_task"
+        " ON topic_submissions(task_id, id)")
     if changed:
         conn.commit()
+
+
+def _ensure_grade_score(conn: sqlite3.Connection) -> None:
+    """essay_grades 表补列（含 EXAM-P1-001 专题列，兼容旧库惰性迁移）。"""
+    _ensure_topic_columns(conn)
 
 
 def _parse_grade_score(result: str) -> float:
@@ -5434,7 +5582,13 @@ def save_essay_rubric(key: str, value: str) -> None:
 def save_essay_grade(category: str, question: str, answer: str,
                      total_score: int, result: str, score: float | None = None,
                      level: str = "", points_json: str = "", dims_json: str = "",
-                     rewrite_json: str = "") -> int:
+                     rewrite_json: str = "", *, task_id: str = "",
+                     topic_id: str = "", material_id: str = "",
+                     material_version: int = 0, checklist_version: int = 0,
+                     submission_id: str = "", source: str = "",
+                     snapshot_json: str = "", parent_submission_id: str = "",
+                     revised_item_id: str = "", hint_used: bool = False,
+                     review_scope: str = "") -> int:
     """保存批改记录。score 为空时从 result 文本解析（兼容纯文本降级）。"""
     conn = connect()
     _ensure_grade_score(conn)
@@ -5443,11 +5597,17 @@ def save_essay_grade(category: str, question: str, answer: str,
     cur = conn.execute(
         "INSERT INTO essay_grades"
         "(category,question,answer,total_score,result,score,level,"
-        "points_json,dims_json,rewrite_json,created_at)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "points_json,dims_json,rewrite_json,task_id,topic_id,material_id,"
+        "material_version,checklist_version,submission_id,source,snapshot_json,"
+        "parent_submission_id,revised_item_id,hint_used,review_scope,created_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (category, question[:2000], answer[:8000], total_score, result,
          float(score or 0), level or "", points_json or "", dims_json or "",
-         rewrite_json or "", time.time()))
+         rewrite_json or "", task_id or "", topic_id or "", material_id or "",
+         int(material_version or 0), int(checklist_version or 0),
+         submission_id or "", source or "", snapshot_json or "",
+         parent_submission_id or "", revised_item_id or "",
+         1 if hint_used else 0, review_scope or "", time.time()))
     conn.commit()
     gid = cur.lastrowid
     conn.close()
@@ -5459,7 +5619,9 @@ def list_essay_grades(limit: int = 50) -> list[dict]:
     _ensure_grade_score(conn)
     rows = conn.execute(
         "SELECT id, category, question, total_score, result, score, level,"
-        " created_at FROM essay_grades ORDER BY id DESC LIMIT ?",
+        " task_id, topic_id, material_id, material_version, checklist_version,"
+        " submission_id, source, parent_submission_id, revised_item_id,"
+        " review_scope, points_json, created_at FROM essay_grades ORDER BY id DESC LIMIT ?",
         (limit,)).fetchall()
     items = []
     for r in rows:
@@ -5509,7 +5671,21 @@ def essay_score_trend(category: str = "", limit: int = 30) -> list[dict]:
 
 def get_essay_grade(gid: int) -> dict | None:
     conn = connect()
+    _ensure_grade_score(conn)
     row = conn.execute("SELECT * FROM essay_grades WHERE id=?", (gid,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def get_essay_grade_by_submission(submission_id: str) -> dict | None:
+    sid = str(submission_id or "").strip()
+    if not sid:
+        return None
+    conn = connect()
+    _ensure_grade_score(conn)
+    row = conn.execute(
+        "SELECT * FROM essay_grades WHERE submission_id=? ORDER BY id LIMIT 1",
+        (sid,)).fetchone()
     conn.close()
     return dict(row) if row else None
 
@@ -5554,6 +5730,11 @@ def _ensure_essay_weak(conn: sqlite3.Connection) -> None:
             last_result TEXT DEFAULT '',
             last_review_at REAL DEFAULT 0,
             review_count INTEGER DEFAULT 0,
+            task_id TEXT DEFAULT '',
+            topic_id TEXT DEFAULT '',
+            material_id TEXT DEFAULT '',
+            point_id TEXT DEFAULT '',
+            capability TEXT DEFAULT '',
             UNIQUE(category, point_name))""")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS essay_weak_events (
@@ -5561,7 +5742,18 @@ def _ensure_essay_weak(conn: sqlite3.Connection) -> None:
             category TEXT NOT NULL,
             point_name TEXT NOT NULL,
             created_at REAL,
+            task_id TEXT DEFAULT '',
+            topic_id TEXT DEFAULT '',
+            material_id TEXT DEFAULT '',
+            point_id TEXT DEFAULT '',
+            capability TEXT DEFAULT '',
+            status TEXT DEFAULT '',
+            score REAL DEFAULT 0,
+            full REAL DEFAULT 0,
+            evidence_json TEXT DEFAULT '',
+            submission_id TEXT DEFAULT '',
             PRIMARY KEY(grade_id, point_name))""")
+    _ensure_topic_columns(conn)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(essay_weak_points)")}
     changed = False
     for col, ddl in (
@@ -5594,7 +5786,8 @@ def _essay_weak_dict(row) -> dict:
     return d
 
 
-def record_essay_weak_points(gid: int, category: str, points, now: float | None = None) -> list[dict]:
+def record_essay_weak_points(gid: int, category: str, points, now: float | None = None,
+                             context: dict | None = None) -> list[dict]:
     """把一次批改的失分点写进薄弱点复习队列（命中项忽略）。
 
     只收「缺失 / 部分命中」两种状态；去重键 `(category, point_name)`，
@@ -5602,13 +5795,15 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
     `source` 记为 `essay_grade:{gid}`，便于从复习项反查原始批改。
     同一 `grade_id`（含重试、同批改内同名要点）只计一次，由
     `essay_weak_events(grade_id, point_name)` 保证。
-    返回本次写入/更新的行，`repeat=True` 表示已属「反复错」。
+    EXAM-P1-001：事件额外保存任务/材料/评分项/能力/证据/提交版本，
+    详情可按评分项追溯，不再只靠同名考点找最近一次批改。
     """
     if not points:
         return []
     now = time.time() if now is None else float(now)
     day = 86400.0
     due_at = now + EBBINGHAUS_DAYS[0] * day
+    ctx = context if isinstance(context, dict) else {}
     conn = connect()
     _ensure_essay_weak(conn)
     out: list[dict] = []
@@ -5619,11 +5814,26 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
         status = str(p.get("status") or "").strip()
         if not name or status not in ("缺失", "部分命中"):
             continue
+        task_id = str(p.get("task_id") or ctx.get("task_id") or "")
+        topic_id = str(p.get("topic_id") or ctx.get("topic_id") or "")
+        material_id = str(p.get("material_id") or ctx.get("material_id") or "")
+        point_id = str(p.get("point_id") or p.get("item_id") or "")
+        capability = str(p.get("capability") or "")
+        submission_id = str(p.get("submission_id") or ctx.get("submission_id") or "")
+        ev = p.get("evidence")
+        evidence_json = (json.dumps(ev, ensure_ascii=False)
+                         if isinstance(ev, dict) else str(p.get("evidence_json") or ""))
+        score = float(p.get("score") or 0)
+        full = float(p.get("full") or 0)
         before = conn.total_changes
         conn.execute(
             "INSERT OR IGNORE INTO essay_weak_events"
-            "(grade_id, category, point_name, created_at) VALUES(?,?,?,?)",
-            (int(gid), category, name, now))
+            "(grade_id,category,point_name,created_at,task_id,topic_id,"
+            " material_id,point_id,capability,status,score,full,"
+            " evidence_json,submission_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (int(gid), category, name, now, task_id, topic_id, material_id,
+             point_id, capability, status, score, full, evidence_json,
+             submission_id))
         if conn.total_changes == before:
             # 同一批改记录已处理过该要点：不重复累计，只回读当前状态
             row = conn.execute(
@@ -5644,17 +5854,21 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
             miss = int(prev["miss_count"] or 0) + 1
             conn.execute(
                 "UPDATE essay_weak_points SET miss_count=?, last_status=?,"
-                " last_grade_id=?, source=?, stage=1, due_at=?, updated_at=?"
+                " last_grade_id=?, source=?, stage=1, due_at=?, updated_at=?,"
+                " task_id=?, topic_id=?, material_id=?, point_id=?, capability=?"
                 " WHERE id=?",
-                (miss, status, int(gid), f"essay_grade:{gid}", due_at, now, wid))
+                (miss, status, int(gid), f"essay_grade:{gid}", due_at, now,
+                 task_id, topic_id, material_id, point_id, capability, wid))
         else:
             miss = 1
             cur = conn.execute(
                 "INSERT INTO essay_weak_points"
                 "(category,point_name,miss_count,last_status,last_grade_id,"
-                " source,stage,due_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                " source,stage,due_at,updated_at,task_id,topic_id,material_id,"
+                " point_id,capability) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (category, name, miss, status, int(gid),
-                 f"essay_grade:{gid}", 1, due_at, now))
+                 f"essay_grade:{gid}", 1, due_at, now, task_id, topic_id,
+                 material_id, point_id, capability))
             wid = int(cur.lastrowid or 0)
         out.append({
             "id": wid,
@@ -5667,6 +5881,11 @@ def record_essay_weak_points(gid: int, category: str, points, now: float | None 
             "source": f"essay_grade:{gid}",
             "stage": 1,
             "due_at": due_at,
+            "task_id": task_id,
+            "topic_id": topic_id,
+            "material_id": material_id,
+            "point_id": point_id,
+            "capability": capability,
             "deduped": False,
         })
     conn.commit()
@@ -5681,7 +5900,8 @@ def list_essay_weak_points(category: str = "", due_only: bool = False,
     _ensure_essay_weak(conn)
     sql = ("SELECT id, category, point_name, miss_count, last_status,"
            " last_grade_id, source, stage, due_at, updated_at,"
-           " last_rewrite, last_result, last_review_at, review_count"
+           " last_rewrite, last_result, last_review_at, review_count,"
+           " task_id, topic_id, material_id, point_id, capability"
            " FROM essay_weak_points WHERE 1=1")
     args: list = []
     if category:
@@ -5712,7 +5932,10 @@ def get_essay_weak_detail(wid: int) -> dict | None:
     if gid > 0:
         g = conn.execute(
             "SELECT id, category, question, answer, total_score, result, score,"
-            " level, points_json, dims_json, rewrite_json, created_at"
+            " level, points_json, dims_json, rewrite_json, task_id, topic_id,"
+            " material_id, material_version, checklist_version, submission_id,"
+            " source, snapshot_json, parent_submission_id, revised_item_id,"
+            " hint_used, review_scope, created_at"
             " FROM essay_grades WHERE id=?", (gid,)).fetchone()
         if g:
             grade = dict(g)
@@ -5720,8 +5943,73 @@ def get_essay_weak_detail(wid: int) -> dict | None:
                 grade["points"] = json.loads(grade.get("points_json") or "[]")
             except (TypeError, ValueError):
                 grade["points"] = []
+            try:
+                grade["snapshot"] = json.loads(grade.get("snapshot_json") or "null")
+            except (TypeError, ValueError):
+                grade["snapshot"] = None
+    # 评分项级追溯：同名考点跨材料时，逐条列出对应批改/原题/证据
+    occurrences: list[dict] = []
+    occ_rows = conn.execute(
+        "SELECT e.grade_id, e.category, e.point_name, e.task_id, e.topic_id,"
+        " e.material_id, e.point_id, e.capability, e.status, e.score, e.full,"
+        " e.evidence_json, e.submission_id, e.created_at,"
+        " g.question, g.answer, g.source, g.snapshot_json, g.checklist_version"
+        " FROM essay_weak_events e LEFT JOIN essay_grades g ON g.id=e.grade_id"
+        " WHERE e.category=? AND e.point_name=?"
+        " ORDER BY e.grade_id DESC LIMIT 30",
+        (d.get("category") or "", d.get("point_name") or "")).fetchall()
+    for r in occ_rows:
+        o = dict(r)
+        snap = {}
+        try:
+            snap = json.loads(o.get("snapshot_json") or "{}") or {}
+        except (TypeError, ValueError):
+            snap = {}
+        try:
+            o["evidence"] = json.loads(o.get("evidence_json") or "null")
+        except (TypeError, ValueError):
+            o["evidence"] = None
+        o.pop("snapshot_json", None)
+        o["question"] = o.get("question") or snap.get("question", "")
+        o["task_title"] = snap.get("task_title", "")
+        o["material_title"] = snap.get("material_title", "")
+        o["topic_title"] = snap.get("topic_title", "")
+        occurrences.append(o)
+    # 补写版本：取最近一次批改对应任务的作答版本（原答 + 修订）
+    rewrite_versions: list[dict] = []
+    task_id = d.get("task_id") or (grade or {}).get("task_id") or ""
+    if not task_id:
+        task_id = next((o.get("task_id") for o in occurrences if o.get("task_id")), "")
+    if task_id:
+        for s in conn.execute(
+                "SELECT submission_id, task_id, topic_id, material_id, answer,"
+                " hint_used, mode, parent_submission_id, revised_item_id,"
+                " version, grade_id, created_at FROM topic_submissions"
+                " WHERE task_id=? ORDER BY id ASC LIMIT 30", (task_id,)).fetchall():
+            rewrite_versions.append(dict(s))
     conn.close()
+    # 能力、原题与新材料复测建议
+    capability = d.get("capability") or ""
+    if not capability:
+        for p in (grade or {}).get("points") or []:
+            if str(p.get("name") or p.get("point_name") or "") == d.get("point_name"):
+                capability = str(p.get("capability") or "")
+                if capability:
+                    break
+    d["capability"] = capability
+    retest_tasks: list[dict] = []
+    if capability:
+        try:
+            from . import local_topics as _lt
+            retest_tasks = _lt.find_tasks_by_capability(
+                capability, exclude_topic_id=d.get("topic_id") or
+                (grade or {}).get("topic_id") or "")
+        except Exception:  # noqa: BLE001
+            retest_tasks = []
     d["grade"] = grade
+    d["occurrences"] = occurrences
+    d["rewrite_versions"] = rewrite_versions
+    d["retest_tasks"] = retest_tasks
     d["grade_missing"] = grade is None
     if grade is None:
         d["grade_hint"] = (
@@ -7629,3 +7917,134 @@ def add_answers_batch(items: list, session_id: str = "") -> dict:
         }
     finally:
         conn.close()
+
+
+# ================================================================
+# EXAM-P1-001：地方专题草稿、作答版本与批改快照
+# ================================================================
+
+def _topic_draft_dict(row) -> dict:
+    d = dict(row)
+    try:
+        d["scroll"] = json.loads(d.get("scroll_json") or "{}")
+    except (TypeError, ValueError):
+        d["scroll"] = {}
+    return d
+
+
+def save_topic_draft(task_id: str, topic_id: str = "", content: str = "",
+                     cursor_pos: int = 0, selected_paragraph: str = "",
+                     panel: str = "answer", scroll: dict | None = None) -> dict:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return {}
+    now = time.time()
+    scroll_json = json.dumps(scroll or {}, ensure_ascii=False)
+    conn = connect()
+    _ensure_grade_score(conn)
+    conn.execute(
+        """INSERT INTO topic_drafts
+           (task_id,topic_id,content,cursor_pos,selected_paragraph,panel,
+            scroll_json,updated_at) VALUES(?,?,?,?,?,?,?,?)
+           ON CONFLICT(task_id) DO UPDATE SET
+             topic_id=excluded.topic_id, content=excluded.content,
+             cursor_pos=excluded.cursor_pos,
+             selected_paragraph=excluded.selected_paragraph,
+             panel=excluded.panel, scroll_json=excluded.scroll_json,
+             updated_at=excluded.updated_at""",
+        (tid, topic_id or "", content or "", max(0, int(cursor_pos or 0)),
+         selected_paragraph or "", panel or "answer", scroll_json, now))
+    conn.commit()
+    row = conn.execute("SELECT * FROM topic_drafts WHERE task_id=?", (tid,)).fetchone()
+    conn.close()
+    return _topic_draft_dict(row) if row else {}
+
+
+def get_topic_draft(task_id: str) -> dict | None:
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    conn = connect()
+    _ensure_grade_score(conn)
+    row = conn.execute("SELECT * FROM topic_drafts WHERE task_id=?", (tid,)).fetchone()
+    conn.close()
+    return _topic_draft_dict(row) if row else None
+
+
+def list_topic_drafts(topic_id: str = "") -> list[dict]:
+    conn = connect()
+    _ensure_grade_score(conn)
+    sql = "SELECT * FROM topic_drafts"
+    args: list = []
+    if topic_id:
+        sql += " WHERE topic_id=?"
+        args.append(topic_id)
+    sql += " ORDER BY updated_at DESC"
+    rows = conn.execute(sql, args).fetchall()
+    conn.close()
+    return [_topic_draft_dict(r) for r in rows]
+
+
+def save_topic_submission(submission_id: str, task_id: str, topic_id: str = "",
+                          material_id: str = "", material_version: int = 0,
+                          checklist_version: int = 0, answer: str = "",
+                          hint_used: bool = False, mode: str = "local",
+                          parent_submission_id: str = "",
+                          revised_item_id: str = "", version: int = 1,
+                          grade_id: int = 0) -> int:
+    conn = connect()
+    _ensure_grade_score(conn)
+    cur = conn.execute(
+        """INSERT INTO topic_submissions
+           (submission_id,task_id,topic_id,material_id,material_version,
+            checklist_version,answer,hint_used,mode,parent_submission_id,
+            revised_item_id,version,grade_id,created_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (str(submission_id), str(task_id), topic_id or "", material_id or "",
+         int(material_version or 0), int(checklist_version or 0),
+         (answer or "")[:8000], 1 if hint_used else 0, mode or "local",
+         parent_submission_id or "", revised_item_id or "", int(version or 1),
+         int(grade_id or 0), time.time()))
+    conn.commit()
+    sid = int(cur.lastrowid or 0)
+    conn.close()
+    return sid
+
+
+def get_topic_submission(submission_id: str) -> dict | None:
+    conn = connect()
+    _ensure_grade_score(conn)
+    row = conn.execute(
+        "SELECT * FROM topic_submissions WHERE submission_id=?",
+        (str(submission_id or ""),)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def list_topic_submissions(task_id: str = "", topic_id: str = "",
+                           limit: int = 50) -> list[dict]:
+    conn = connect()
+    _ensure_grade_score(conn)
+    sql = "SELECT * FROM topic_submissions WHERE 1=1"
+    args: list = []
+    if task_id:
+        sql += " AND task_id=?"
+        args.append(task_id)
+    if topic_id:
+        sql += " AND topic_id=?"
+        args.append(topic_id)
+    sql += " ORDER BY id DESC LIMIT ?"
+    args.append(max(1, min(200, int(limit))))
+    rows = conn.execute(sql, args).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def update_topic_submission_grade(submission_id: str, grade_id: int) -> None:
+    conn = connect()
+    _ensure_grade_score(conn)
+    conn.execute(
+        "UPDATE topic_submissions SET grade_id=? WHERE submission_id=?",
+        (int(grade_id or 0), str(submission_id or "")))
+    conn.commit()
+    conn.close()

@@ -292,7 +292,7 @@ const TITLES = { training: "练习中心", "review-center": "复习巩固", know
   run: "做题中", login: "登录", register: "注册", all: "全部功能",
   report: "周报", history: "做题记录", paper: "组卷", logic: "判断专项",
   formula: "列式专项", wordfill: "词语填空", speed: "速算",
-  essay: "申论综应", wenxian: "科技文献", shizheng: "时政", grade: "AI 批改",
+  essay: "申论综应", topics: "同材五问", wenxian: "科技文献", shizheng: "时政", grade: "AI 批改",
   "zy-notes": "综应考点",
   "xc-notes": "行测速查",
   "sl-notes": "申论速查",
@@ -1302,7 +1302,7 @@ const ROUTES = {
   all: renderAll, report: renderReport,
   time: renderTimeAnalysis,
   speed: renderSpeed, wordfill: renderWordfill,
-  essay: renderEssay, wenxian: renderWenxian,
+  essay: renderEssay, topics: renderTopics, wenxian: renderWenxian,
   "zy-notes": renderZyNotes,
   "xc-notes": renderXcNotes,
   "sl-notes": renderSlNotes,
@@ -3058,6 +3058,15 @@ async function drawDue(box, tok) {
     wbox.innerHTML = `<div class="card" style="margin-top:10px;border-left:3px solid var(--cinnabar)">
       <h3 style="margin:0 0 6px">${esc(d.point_name)}</h3>
       <div class="meta">${esc(d.reason || "")} · 缺 ${d.miss_count} 次 · 第 ${d.stage} 档</div>
+      ${d.capability ? `<div class="meta" style="margin-top:4px">能力：${esc(d.capability)}</div>` : ""}
+      ${(d.occurrences || []).length ? `<div style="margin-top:8px"><b>按评分项追溯</b>${d.occurrences.slice(0, 4).map(o => `<div class="meta" style="padding:4px 0;border-bottom:1px dashed var(--line)">
+        ${esc(o.task_title || o.task_id || "批改")} · ${esc(o.status || "")} · ${esc(o.score)}/${esc(o.full)} · <a href="#/grade/${o.grade_id}">#${o.grade_id}</a>
+        <div>原题：${esc((o.question || "").slice(0, 70))}</div>
+        ${o.evidence && o.evidence.paragraph_label ? `<div>证据：${esc(o.evidence.paragraph_label)}${o.evidence.located === false ? "（待核）" : ""}</div>` : ""}
+        ${o.answer_quote ? `<div>原答：${esc(o.answer_quote)}</div>` : ""}
+      </div>`).join("")}</div>` : ""}
+      ${(d.rewrite_versions || []).length ? `<div style="margin-top:8px"><b>补写版本</b>${d.rewrite_versions.slice(-4).map(v => `<div class="meta">v${esc(v.version)} · ${v.parent_submission_id ? "补写" : "原答"} · ${esc((v.answer || "").slice(0, 48))}${v.grade_id ? ` · <a href="#/grade/${v.grade_id}">#${v.grade_id}</a>` : ""}</div>`).join("")}</div>` : ""}
+      ${(d.retest_tasks || []).length ? `<div style="margin-top:8px"><b>新材料复测</b><div class="m-topic-chips" style="margin-top:4px">${d.retest_tasks.slice(0, 4).map(t => `<a href="#/topics/${encodeURIComponent(t.task_id)}">${esc(t.topic_title)} · ${esc(t.code)}</a>`).join("")}</div></div>` : ""}
       ${g ? `
         <div style="margin-top:8px"><b>题目</b><div class="md-body">${md(g.question || "")}</div></div>
         <div style="margin-top:8px"><b>原答</b><div class="md-body">${md(g.answer || "")}</div></div>
@@ -6024,6 +6033,360 @@ async function renderArgumentQuiz() {
 
 /* ---------- 申论综应方法论 ---------- */
 
+/* =====================================================
+   同材五问 · 地方专题工作区（移动，EXAM-P1-001）
+===================================================== */
+function mTopicSid() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+  return "s-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
+}
+function mTopicTime(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  return `${d.getMonth() + 1}-${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+function mTopicGradeHtml(d) {
+  const items = d.items || [];
+  const snap = d.task_snapshot || {};
+  const pending = Number(d.pending_full || 0) > 0;
+  return `<div class="card m-topic-grade" data-gid="${d.grade_id}" style="border-left:3px solid var(--indigo)">
+    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <div><b>${esc(snap.title || d.question || "批改结果")}</b>
+        <div class="meta" style="margin-top:4px">来源：${esc(d.source_label || "历史批改")}${d.checklist_version ? " · 清单 v" + esc(d.checklist_version) : ""}${d.material_version ? " · 材料 v" + esc(d.material_version) : ""} · #${esc(d.grade_id)}</div>
+      </div>
+      <div style="font-weight:700;color:var(--indigo)">${esc(d.score_display || (d.score + "/" + d.total))}</div>
+    </div>
+    ${d.replayed ? `<div class="meta" style="margin-top:6px">已恢复原批改（幂等，未重复入队）</div>` : ""}
+    ${d.review_note ? `<div class="meta" style="margin-top:6px">复核说明：${esc(d.review_note)}</div>` : ""}
+    ${pending ? `<div class="meta" style="margin-top:6px;color:var(--amber)">有 ${d.pending_full} 分引文待核，未计入已核得分；可核对原文后修订。</div>` : ""}
+    ${d.answer ? `<details style="margin-top:6px"><summary class="meta">本次作答</summary><div style="white-space:pre-wrap;margin-top:4px">${esc(d.answer)}</div></details>` : ""}
+    ${items.map(it => {
+      const ev = it.evidence || {};
+      const iid = it.item_id || it.id || "";
+      const bad = it.status !== "命中";
+      return `<div class="m-topic-item" data-item="${esc(iid)}">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <b>${esc(it.name || iid)}</b><span class="tag" style="${it.pending ? "color:var(--amber)" : ""}">${esc(it.status || "")}</span>
+          <span class="meta">${esc(it.score)}/${esc(it.full)}</span>
+          ${it.capability ? `<span class="tag">${esc(it.capability)}</span>` : ""}
+        </div>
+        ${it.comment ? `<div class="meta" style="margin-top:3px">${esc(it.comment)}</div>` : ""}
+        ${ev && (ev.quote || ev.reason) ? `<div class="meta" style="margin-top:3px">证据：${esc(ev.paragraph_label || ev.paragraph_id || "—")}${ev.located === false ? "（待核）" : ""}${ev.quote ? "「" + esc(ev.quote) + "」" : ""}${ev.located === false ? `<div style="color:var(--cinnabar)">${esc(ev.reason || "材料中未找到该引文")}</div>` : ""}</div>` : ""}
+        ${it.proposed_quote ? `<div class="meta" style="margin-top:3px">模型原引文（保留待核）：${esc(it.proposed_quote)}</div>` : ""}
+        ${it.answer_quote ? `<div class="meta" style="margin-top:3px">你的原答：${esc(it.answer_quote)}</div>` : ""}
+        ${bad && it.missing_example ? `<div class="meta" style="margin-top:3px">可补写：${esc(it.missing_example)}</div>` : ""}
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+          ${ev && ev.paragraph_id ? `<button class="btn btn-sm m-topic-goto-para" data-pid="${esc(ev.paragraph_id)}">回到材料 ${esc(ev.paragraph_id)}</button>` : ""}
+          ${bad ? `<button class="btn btn-sm m-topic-rewrite" data-item="${esc(iid)}">补写这句话</button>` : ""}
+        </div>
+      </div>`;
+    }).join("")}
+    ${d.reference_answer ? `<details style="margin-top:8px"><summary class="meta">参考作答（提交后可见）</summary><div style="white-space:pre-wrap;margin-top:4px">${esc(d.reference_answer)}</div></details>` : ""}
+    ${d.weak_points && d.weak_points.length ? `<div class="meta" style="margin-top:6px">已入复习队列：${d.weak_points.map(w => esc(w.point_name || w.name || "")).join("、")}</div>` : ""}
+    <div id="mTopicRewriteBox"></div>
+  </div>`;
+}
+function bindMTopicGrade(root, handlers) {
+  $$(".m-topic-goto-para", root).forEach(b => b.onclick = () => handlers.goto(b.dataset.pid));
+  $$(".m-topic-rewrite", root).forEach(b => b.onclick = () => handlers.rewrite(b.dataset.item));
+}
+function openMTopicRewrite(root, current, itemId, onSubmit) {
+  const box = root.querySelector("#mTopicRewriteBox");
+  if (!box) return;
+  const item = (current.items || []).find(i => String(i.item_id || i.id) === String(itemId)) || {};
+  const docType = (current.task_snapshot || {}).doc_type || "";
+  const oldText = current.answer || "";
+  box.innerHTML = `<div class="card" style="margin-top:8px;border-left:3px solid var(--amber)">
+    <b>补写这句话 · ${esc(item.name || itemId)}</b>
+    <div class="meta" style="margin-top:4px">默认仅复核受影响项，其余沿用原判；原首答保留。${item.missing_example ? "可补：" + esc(item.missing_example) : ""}</div>
+    <textarea id="mTopicRewriteText" rows="5" style="width:100%;margin:6px 0">${esc(oldText)}</textarea>
+    <label class="meta" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="mTopicFullReview"> 修改涉及多段或文种，复核全文</label>
+    <div id="mTopicRewriteMsg" class="meta" style="margin:6px 0"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn btn-primary btn-sm" id="mTopicRewriteSubmit">提交补写并复核</button>
+      <button class="btn btn-sm" id="mTopicRewriteCancel">取消</button>
+    </div>
+  </div>`;
+  const ta = box.querySelector("#mTopicRewriteText");
+  ta.oninput = () => {
+    const now = ta.value;
+    let p = 0;
+    while (p < oldText.length && p < now.length && oldText[p] === now[p]) p++;
+    let s = 0;
+    while (s < oldText.length - p && s < now.length - p &&
+           oldText[oldText.length - 1 - s] === now[now.length - 1 - s]) s++;
+    const changed = Math.max(oldText.length - p - s, now.length - p - s);
+    const big = changed > 80 || (/通知|公文|讲话|倡议|报告|公开信/.test(docType) && changed > 30);
+    if (big) {
+      box.querySelector("#mTopicFullReview").checked = true;
+      box.querySelector("#mTopicRewriteMsg").textContent = "检测到修改可能影响多段或文种，已勾选复核全文；如只改这一句可取消。";
+    }
+  };
+  box.querySelector("#mTopicRewriteCancel").onclick = () => { box.innerHTML = ""; };
+  box.querySelector("#mTopicRewriteSubmit").onclick = async () => {
+    const text = ta.value.trim();
+    if (!text) { box.querySelector("#mTopicRewriteMsg").textContent = "补写内容不能为空"; return; }
+    box.querySelector("#mTopicRewriteSubmit").disabled = true;
+    box.querySelector("#mTopicRewriteMsg").textContent = "复核中…";
+    try { await onSubmit(text, itemId, box.querySelector("#mTopicFullReview").checked); }
+    catch (e) { box.querySelector("#mTopicRewriteMsg").textContent = "提交失败：" + e.message; box.querySelector("#mTopicRewriteSubmit").disabled = false; }
+  };
+}
+
+async function renderTopics(taskId) {
+  const data = await api("/api/topics");
+  const topics = data.topics || [];
+  const allTasks = [];
+  topics.forEach(t => { (t.tasks || []).forEach(k => allTasks.push(Object.assign({}, k, { topic: t }))); });
+  if (!taskId) {
+    view.innerHTML = `
+      <div class="page-head">
+        <h2>同材五问 · 地方专题</h2>
+        <p class="muted">原创模拟材料（非官方真题）· 审校 ${esc(data.review_date || "")}</p>
+      </div>
+      <div class="card" style="border-left:3px solid var(--amber)">
+        <b>原创模拟 · 编辑评审</b>
+        <div class="meta" style="margin-top:4px">独立目录与来源标识，不与真题库混算；主攻/第二目标卷别任务优先排序，切换角色自动保存草稿。</div>
+      </div>
+      ${topics.map(t => `
+        <div class="card" style="margin-top:10px">
+          <b>${esc(t.title)}</b>
+          <div class="meta" style="margin-top:4px">${esc(t.summary || "")}</div>
+          <div class="meta" style="margin-top:4px">材料 v${esc(t.material.version)} · 草稿 ${t.progress.drafts} · 作答 ${t.progress.submissions}</div>
+          <div class="m-topic-chips" style="margin-top:8px">
+            ${(t.tasks || []).map(k => `<a href="#/topics/${encodeURIComponent(k.id)}">${esc(k.code)} ${esc(k.title)} · ${esc(k.target_name)}${k.draft ? " · 草稿" : ""}</a>`).join("")}
+          </div>
+        </div>`).join("")}`;
+    return;
+  }
+  const task = allTasks.find(x => x.id === taskId);
+  if (!task) {
+    view.innerHTML = `<div class="card"><b>任务不存在</b><div style="margin-top:8px"><a class="btn btn-primary btn-sm" href="#/topics">返回专题列表</a></div></div>`;
+    return;
+  }
+  const topic = task.topic;
+  const [dr, hist] = await Promise.all([
+    api("/api/topics/drafts/" + encodeURIComponent(taskId)),
+    api("/api/topics/history?task_id=" + encodeURIComponent(taskId)),
+  ]);
+  const draft = dr.draft || {};
+  let selectedPara = draft.selected_paragraph || "";
+  let activePanel = draft.panel || "answer";
+  let pendingSid = "";
+  let currentGrade = null;
+  let saveTimer = null;
+
+  view.innerHTML = `
+    <div class="page-head">
+      <h2>${esc(task.code)} ${esc(task.title)}</h2>
+      <p class="muted">${esc(topic.title)} · ${esc(task.target_name)} · ${esc(task.role)} · ${esc(task.doc_type)} · 限 ${esc(task.limit)} 字</p>
+    </div>
+    <div class="m-topic-chips" id="mTopicTasks" style="margin-bottom:8px">
+      ${(topic.tasks || []).map(k => `<a class="${k.id === task.id ? "on" : ""}" href="#/topics/${encodeURIComponent(k.id)}">${esc(k.code)} ${esc(k.title)}</a>`).join("")}
+    </div>
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <b>${esc(task.code)} · ${esc(task.title)}</b>
+        <span class="meta" id="mTopicSaveState">${draft.updated_at ? "草稿已恢复 · " + mTopicTime(draft.updated_at) : "未保存草稿"}</span>
+      </div>
+      <div class="meta" style="margin-top:4px">${esc(task.target_name)} · ${esc(task.role)} · ${esc(task.doc_type)} · 清单 v${esc(task.checklist_version)} · 原创模拟</div>
+      <div class="tab-strip" id="mTopicTabs" style="margin-top:8px">
+        <span class="tab-chip" data-tab="material">材料</span>
+        <span class="tab-chip on" data-tab="answer">作答</span>
+        <span class="tab-chip" data-tab="result">批改</span>
+      </div>
+    </div>
+    <div id="mTopicMaterialPanel" class="card" style="display:none">
+      <b>材料 · ${esc(topic.material.title)}</b>
+      <div class="meta" style="margin:4px 0 8px">材料 v${esc(topic.material.version)} · 原创模拟 · ${esc(topic.summary || "")}</div>
+      ${(topic.material.paragraphs || []).map(p => `<div class="m-topic-para ${p.id === selectedPara ? "active" : ""}" id="mTopicPara-${esc(p.id)}" data-pid="${esc(p.id)}">
+        <span class="tag">${esc(p.label || p.id)}</span>
+        <div style="margin-top:4px;white-space:pre-wrap">${esc(p.text)}</div>
+      </div>`).join("")}
+    </div>
+    <div id="mTopicAnswerPanel" class="card">
+      <div style="line-height:1.8"><b>题目</b>：${esc(task.question)}</div>
+      <textarea id="mTopicAnswer" rows="9" placeholder="在此作答；切换任务或角色会自动保存草稿" style="width:100%;margin-top:8px;line-height:1.8">${esc(draft.content || "")}</textarea>
+      <div style="display:flex;justify-content:space-between;gap:8px;margin-top:4px">
+        <span class="meta" id="mTopicCount">0 字</span>
+        <span class="meta">提交前隐藏参考</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
+        <button class="btn btn-primary btn-sm" id="mTopicGrade">提交批改</button>
+        <button class="btn btn-sm" id="mTopicSelfEval">离线清单自评</button>
+        <button class="btn btn-sm" id="mTopicSave">保存草稿</button>
+        <button class="btn btn-sm" id="mTopicLast" ${task.last_submission ? "" : "disabled"}>查看上次作答</button>
+      </div>
+      <div id="mTopicSelfBox" style="display:none;margin-top:8px"></div>
+    </div>
+    <div id="mTopicResultPanel" class="card" style="display:none">
+      <div id="mTopicResult"></div>
+      <div style="margin-top:10px"><b>本题历史批改</b><div class="meta">点击按当时版本快照回放</div><div id="mTopicHistory" style="margin-top:6px"></div></div>
+    </div>`;
+
+  const matPanel = $("#mTopicMaterialPanel");
+  const ansPanel = $("#mTopicAnswerPanel");
+  const resPanel = $("#mTopicResultPanel");
+  const ans = $("#mTopicAnswer");
+  const stateEl = $("#mTopicSaveState");
+  const countEl = $("#mTopicCount");
+  const resultEl = $("#mTopicResult");
+  const histEl = $("#mTopicHistory");
+
+  function countWords() {
+    countEl.textContent = (ans.value || "").replace(/\s/g, "").length + " 字";
+  }
+  function draftPayload() {
+    return {
+      task_id: taskId, topic_id: topic.id,
+      content: ans.value || "", cursor_pos: ans.selectionStart || 0,
+      selected_paragraph: selectedPara, panel: activePanel,
+      scroll: { material: matPanel.scrollTop || 0, answer: ans.scrollTop || 0, page: window.scrollY || 0 },
+    };
+  }
+  async function saveDraft(force) {
+    if (!force && !ans.value && !selectedPara) return;
+    try {
+      await api("/api/topics/drafts", draftPayload());
+      stateEl.textContent = "草稿已保存 · " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    } catch (e) { stateEl.textContent = "草稿保存失败：" + e.message; }
+  }
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveDraft(false), 600);
+  }
+  function selectPara(pid, doScroll) {
+    selectedPara = pid;
+    $$(".m-topic-para", matPanel).forEach(el => el.classList.toggle("active", el.dataset.pid === pid));
+    const el = $("#mTopicPara-" + pid);
+    if (doScroll && el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  function setPanel(panel) {
+    activePanel = panel;
+    $$("#mTopicTabs .tab-chip").forEach(x => x.classList.toggle("on", x.dataset.tab === panel));
+    matPanel.style.display = panel === "material" ? "" : "none";
+    ansPanel.style.display = panel === "answer" ? "" : "none";
+    resPanel.style.display = panel === "result" ? "" : "none";
+  }
+  function gotoPara(pid) {
+    setPanel("material");
+    selectPara(pid, true);
+    scheduleSave();
+  }
+  function renderHistory() {
+    const rows = hist.items || [];
+    histEl.innerHTML = rows.length ? rows.map(r => `<div class="m-topic-hist" data-gid="${r.grade_id}" style="padding:6px 0;border-bottom:1px dashed var(--line);display:flex;justify-content:space-between;gap:8px">
+      <span>#${esc(r.grade_id)} · ${esc(r.score_display || (r.score + "/" + r.total_score))} · ${esc(r.source_label || "")}</span><span class="meta">${mTopicTime(r.created_at)} →</span>
+    </div>`).join("") : `<div class="meta">还没有批改记录</div>`;
+    $$(".m-topic-hist", histEl).forEach(el => el.onclick = async () => {
+      try { showGrade(await api("/api/topics/grades/" + el.dataset.gid), true); }
+      catch (e) { toast("回放失败：" + e.message); }
+    });
+  }
+  function showGrade(d, isReplay) {
+    currentGrade = d;
+    resultEl.innerHTML = mTopicGradeHtml(d);
+    bindMTopicGrade(resultEl, {
+      goto: gotoPara,
+      rewrite: itemId => openMTopicRewrite(resultEl, currentGrade, itemId, submitRevision),
+    });
+    if (!isReplay) {
+      const item = { grade_id: d.grade_id, score: d.score, total_score: d.total, source_label: d.source_label, created_at: d.created_at };
+      hist.items = [item].concat((hist.items || []).filter(x => x.grade_id !== d.grade_id));
+      renderHistory();
+    }
+    setPanel("result");
+    resPanel.scrollIntoView({ block: "start" });
+  }
+  async function submitGrade(mode, selfItems) {
+    const answer = (ans.value || "").trim();
+    if (!answer) { toast("请先作答"); return; }
+    if (!pendingSid) pendingSid = mTopicSid();
+    const btn = $("#mTopicGrade");
+    if (btn) btn.disabled = true;
+    try {
+      const payload = { task_id: taskId, answer, submission_id: pendingSid, mode: mode || "local", hint_used: false };
+      if (selfItems) payload.self_items = selfItems;
+      const d = await api("/api/topics/grade", payload);
+      pendingSid = "";
+      if (!d.ok) throw new Error(d.error || "批改失败");
+      showGrade(d, false);
+    } catch (e) { toast("提交失败（保留提交编号可重试）：" + e.message); }
+    finally { if (btn) btn.disabled = false; }
+  }
+  async function submitRevision(text, itemId, fullReview) {
+    const d = await api("/api/topics/grade", {
+      task_id: taskId, answer: text, submission_id: mTopicSid(),
+      parent_submission_id: currentGrade.submission_id,
+      revised_item_id: itemId, force_full_review: !!fullReview,
+    });
+    if (!d.ok) throw new Error(d.error || "复核失败");
+    ans.value = text;
+    countWords();
+    scheduleSave();
+    showGrade(d, false);
+  }
+  function openSelfBox() {
+    const box = $("#mTopicSelfBox");
+    if (!box) return;
+    box.style.display = "block";
+    box.innerHTML = `<div style="border-top:1px dashed var(--line);padding-top:8px">
+      <b>离线清单自评</b>
+      <div class="meta" style="margin:4px 0 6px">按清单勾选；提交后来源标为「离线清单自评」，可回看。</div>
+      ${(task.items || []).map(it => `<label style="display:flex;justify-content:space-between;gap:8px;align-items:center;padding:4px 0">
+        <span style="font-size:calc(13px * var(--fs))">${esc(it.name)} <span class="meta">（${esc(it.full)} 分）</span></span>
+        <select class="m-topic-self-item" data-id="${esc(it.id)}" style="min-width:100px">
+          <option value="命中">命中</option><option value="部分命中">部分命中</option><option value="缺失" selected>缺失</option>
+        </select>
+      </label>`).join("")}
+      <button class="btn btn-primary btn-sm" id="mTopicSelfSubmit" style="margin-top:6px">提交自评</button>
+    </div>`;
+    box.querySelector("#mTopicSelfSubmit").onclick = () => {
+      const map = {};
+      $$(".m-topic-self-item", box).forEach(s => { map[s.dataset.id] = s.value; });
+      submitGrade("self_eval", map);
+    };
+  }
+
+  ans.value = draft.content || "";
+  countWords();
+  if (selectedPara) selectPara(selectedPara, false);
+  if (draft.cursor_pos) {
+    const pos = Math.min(Number(draft.cursor_pos) || 0, ans.value.length);
+    try { ans.setSelectionRange(pos, pos); } catch (e) {}
+  }
+  setPanel(activePanel || "answer");
+  requestAnimationFrame(() => {
+    if (draft.scroll) {
+      if (draft.scroll.material) matPanel.scrollTop = Number(draft.scroll.material) || 0;
+      if (draft.scroll.answer) ans.scrollTop = Number(draft.scroll.answer) || 0;
+      if (draft.scroll.page) window.scrollTo(0, Number(draft.scroll.page) || 0);
+    }
+  });
+  ans.addEventListener("input", () => { countWords(); scheduleSave(); });
+  ans.addEventListener("keyup", scheduleSave);
+  ans.addEventListener("blur", () => saveDraft(true));
+  $$(".m-topic-para", matPanel).forEach(el => el.onclick = () => { selectPara(el.dataset.pid, false); scheduleSave(); });
+  $$("#mTopicTabs .tab-chip").forEach(t => t.onclick = () => { setPanel(t.dataset.tab); scheduleSave(true); });
+  $("#mTopicSave").onclick = () => saveDraft(true);
+  $("#mTopicGrade").onclick = () => submitGrade("local");
+  $("#mTopicSelfEval").onclick = openSelfBox;
+  $("#mTopicLast").onclick = async () => {
+    if (!task.last_submission || !task.last_submission.grade_id) return;
+    try { showGrade(await api("/api/topics/grades/" + task.last_submission.grade_id), true); }
+    catch (e) { toast("读取失败：" + e.message); }
+  };
+  $("#mTopicTasks").addEventListener("click", async e => {
+    const a = e.target.closest("a");
+    if (!a) return;
+    e.preventDefault();
+    clearTimeout(saveTimer);
+    await saveDraft(true);
+    location.hash = a.getAttribute("href");
+  });
+  renderHistory();
+}
+
 async function renderEssay() {
   const k = await api("/api/knowledge/essay");
   let cur = Object.keys(k)[0];
@@ -6031,6 +6394,7 @@ async function renderEssay() {
     <div class="page-head">
       <h2>申论 · 综应方法论</h2>
       <p class="muted">题型拆解与提分要点 · 主观题的本质是「从材料找点、按题干组装」</p>
+      <div style="margin-top:8px"><a class="btn btn-primary btn-sm" href="#/topics">同材五问 · 地方专题 →</a></div>
     </div>
     <div class="tab-strip" id="essayTabs"></div>
     <div id="essayBody"></div>`;

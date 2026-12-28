@@ -1,0 +1,340 @@
+{
+  "version": "v1.0",
+  "review_date": "2026-12-28",
+  "source_type": "original_simulation",
+  "topics": [
+    {
+      "id": "rural_waste",
+      "title": "农村牧区垃圾治理",
+      "summary": "同一份清运材料，换五种岗位任务：分析建议、执行清单、执法服务、评估建议与牧户通知。",
+      "review_date": "2026-12-28",
+      "source": {
+        "title": "农村牧区垃圾治理政策问答",
+        "publisher": "内蒙古自治区人民政府",
+        "url": "https://www.nmg.gov.cn/zwgk/zcjd/jmwd/202610/t20261026_2969411.html",
+        "source_type": "original_simulation",
+        "note": "材料、角色、时间、数据与参考作答均为原创模拟教学示例，政策资料仅用于核对背景。"
+      },
+      "abilities": ["提取责任主体", "写清办理期限", "交代反馈对象", "证据核对"],
+      "material": {
+        "id": "waste-m1",
+        "version": 1,
+        "title": "共用材料：清运车为什么总是跑空",
+        "paragraphs": [
+          {"id": "p1", "label": "材料一", "text": "甲旗部分牧户住得分散。清运车按统一线路每周进村，有时连续两趟只装半车，有时节后垃圾积压。村干部说，排班看的是上月平均数，没人提前报本周各点的存量。"},
+          {"id": "p2", "label": "材料二", "text": "两个嘎查试用手机小程序报量。年轻人反映方便，一些老人仍不知道什么时候收运。司机收到的纸质班表没有同步更新，常与小程序上的日期相差一天。旗里月底只统计出车次数。"},
+          {"id": "p3", "label": "材料三", "text": "苏木决定从下周起试行四周。每周一 18 时前，牧户可以在小程序上报量，也可请嘎查联络员代报。每周二由联络员在村务栏和微信群公布收运时间、地点，临时变化由联络员电话通知。漏收由联络员登记，车队核实后答复。"},
+          {"id": "p4", "label": "材料四", "text": "一家收运企业被投诉混装垃圾。接访人员掌握一张无法辨认车辆编号的照片。岗位指引要求登记线索、核对职责、必要时移送，并向反映人反馈办理进度。企业请求说明核实依据。试点牵头部门准备在全市推广前对空驶、漏收和群众体验开展比较。"}
+        ]
+      },
+      "tasks": [
+        {
+          "id": "waste-A",
+          "code": "A",
+          "title": "分析建议",
+          "target": "guokao",
+          "paper": "provincial",
+          "target_name": "国考省级以上",
+          "role": "国考中央机关及其省级直属机构综合管理类",
+          "doc_type": "分析建议",
+          "category": "sl_fenxi",
+          "question": "结合材料，分析小程序上线后仍出现清运错位的原因，并为同类项目推广提出建议。限 220 字。",
+          "limit": 220,
+          "reference_answer": "统一排班依赖上月均值，难以反映分散住户和节后需求。线上填报遗漏部分老年群体，司机纸质班表与平台更新脱节。单看出车次数，也难发现空驶和漏收。建议按需求动态调整线路，保留人工代报，统一调度数据并核对司机签收，建立漏收登记和反馈机制。推广前分区域比较空驶、漏收和群众评价，再按居住密度选择方案。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "A1", "name": "需求错配", "full": 2, "evidence_paragraphs": ["p1"], "evidence_quote": "排班看的是上月平均数，没人提前报本周各点的存量", "capability": "问题识别", "missing_example": "统一排班依赖上月均值，难以反映分散住户和节后需求", "acceptable": ["上月均值", "分散住户", "节后需求"], "groups": [["分散"], ["均值", "平均数"], ["需求", "存量", "报量"]]},
+            {"id": "A2", "name": "数字使用与调度断点", "full": 3, "evidence_paragraphs": ["p2"], "evidence_quote": "司机收到的纸质班表没有同步更新，常与小程序上的日期相差一天", "capability": "证据核对", "missing_example": "线上填报遗漏老年群体，司机纸质班表与平台更新脱节", "acceptable": ["老年群体", "纸质班表", "同步更新"], "groups": [["老年", "老人"], ["纸质班表", "班表"], ["同步", "脱节", "更新", "相差"]]},
+            {"id": "A3", "name": "考核偏差", "full": 2, "evidence_paragraphs": ["p2", "p4"], "evidence_quote": "旗里月底只统计出车次数", "capability": "问题识别", "missing_example": "单看出车次数，难发现空驶和漏收", "acceptable": ["出车次数", "空驶", "漏收"], "groups": [["出车次数", "出车"], ["空驶"], ["漏收"]]},
+            {"id": "A4", "name": "有对应措施和推广条件", "full": 3, "evidence_paragraphs": ["p1", "p2", "p4"], "evidence_quote": "试点牵头部门准备在全市推广前对空驶、漏收和群众体验开展比较", "capability": "对策设计", "missing_example": "按需求动态调整线路，保留人工代报，推广前分区域比较空驶、漏收和群众评价", "acceptable": ["动态调整", "人工代报", "比较评价", "推广条件"], "groups": [["动态", "调整", "线路"], ["代报", "人工"], ["比较", "评价", "评估"], ["推广", "居住密度", "方案"]]}
+          ]
+        },
+        {
+          "id": "waste-B",
+          "code": "B",
+          "title": "执行清单",
+          "target": "guokao",
+          "paper": "city",
+          "target_name": "国考市地级",
+          "role": "国考市（地）级及以下直属机构综合管理类",
+          "doc_type": "执行清单",
+          "category": "sl_yingyongwen",
+          "question": "假设你是试点协调人员，拟一份交给嘎查联络员和车队的执行清单。限 180 字。",
+          "limit": 180,
+          "reference_answer": "①联络员周一 18 时前汇总各点报量，为有困难的牧户代报。②车队据此排车，核对纸质班表和平台记录。③联络员周二在村务栏、微信群同步公布时间地点，有变动电话通知。④漏收由联络员登记并转车队核实答复。⑤每周汇总空驶、漏收和群众反馈，四周后提交改进建议。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "B1", "name": "报量及代报", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "每周一 18 时前，牧户可以在小程序上报量，也可请嘎查联络员代报", "capability": "提取责任主体", "missing_example": "联络员周一 18 时前汇总报量，为有困难牧户代报", "acceptable": ["周一18时前", "汇总报量", "代报"], "groups": [["周一", "18"], ["报量", "汇总"], ["代报"]]},
+            {"id": "B2", "name": "排班与同步", "full": 3, "evidence_paragraphs": ["p2", "p3"], "evidence_quote": "司机收到的纸质班表没有同步更新", "capability": "证据核对", "missing_example": "车队据此排车，核对纸质班表和平台记录", "acceptable": ["排车", "核对班表", "平台记录"], "groups": [["车队", "排车"], ["纸质班表", "班表"], ["核对", "平台", "记录"]]},
+            {"id": "B3", "name": "漏收处置", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "漏收由联络员登记，车队核实后答复", "capability": "交代反馈对象", "missing_example": "漏收由联络员登记并转车队核实答复", "acceptable": ["漏收", "登记", "核实答复"], "groups": [["漏收"], ["登记"], ["核实", "答复"]]},
+            {"id": "B4", "name": "分工和复盘", "full": 2, "evidence_paragraphs": ["p3", "p4"], "evidence_quote": "每周二由联络员在村务栏和微信群公布收运时间、地点", "capability": "写清办理期限", "missing_example": "联络员周二公布时间地点，每周汇总反馈并提交改进建议", "acceptable": ["公布时间地点", "汇总反馈", "改进建议"], "groups": [["公布", "村务栏", "微信群", "通知"], ["汇总", "反馈", "改进"]]}
+          ]
+        },
+        {
+          "id": "waste-C",
+          "code": "C",
+          "title": "执法服务",
+          "target": "guokao",
+          "paper": "enforcement",
+          "target_name": "国考行政执法",
+          "role": "国考行政执法类",
+          "doc_type": "执法服务",
+          "category": "sl_duice",
+          "question": "接到混装投诉后，请按材料中的岗位指引说明办理步骤，并拟一句向企业的回应。限 180 字。",
+          "limit": 180,
+          "reference_answer": "登记投诉时间、地点、照片来源和联系方式，说明现有照片难以辨认车辆。核对职责范围，属于职责范围的按程序核查车辆记录并听取企业说明，需移送的记录去向，及时反馈办理进度。向企业回应：「我们正在核对投诉线索和相关记录，核实事项及依据会按规定向贵方说明，请提供当日作业记录。」",
+          "checklist_version": 1,
+          "items": [
+            {"id": "C1", "name": "登记和证据局限", "full": 3, "evidence_paragraphs": ["p4"], "evidence_quote": "接访人员掌握一张无法辨认车辆编号的照片", "capability": "证据核对", "missing_example": "登记投诉线索和照片来源，说明照片无法辨认车辆", "acceptable": ["登记线索", "照片来源", "无法辨认"], "groups": [["登记", "投诉"], ["照片"], ["无法辨认", "难以辨认", "辨认"]]},
+            {"id": "C2", "name": "职责核对和移送", "full": 2, "evidence_paragraphs": ["p4"], "evidence_quote": "岗位指引要求登记线索、核对职责、必要时移送", "capability": "提取责任主体", "missing_example": "核对职责范围，必要时移送并记录去向", "acceptable": ["核对职责", "移送", "记录去向"], "groups": [["职责"], ["移送"]]},
+            {"id": "C3", "name": "核实及听取说明", "full": 3, "evidence_paragraphs": ["p4"], "evidence_quote": "企业请求说明核实依据", "capability": "证据核对", "missing_example": "按程序核查车辆记录并听取企业说明", "acceptable": ["核查记录", "听取说明", "核实依据"], "groups": [["核查", "核实", "调取"], ["记录", "合同"], ["说明", "听取"]]},
+            {"id": "C4", "name": "双向回应", "full": 2, "evidence_paragraphs": ["p4"], "evidence_quote": "向反映人反馈办理进度", "capability": "交代反馈对象", "missing_example": "及时反馈办理进度，并向企业说明核实事项及依据", "acceptable": ["反馈进度", "说明依据", "回应企业"], "groups": [["回应", "说明", "反馈"], ["进度", "依据"]]}
+          ]
+        },
+        {
+          "id": "waste-D",
+          "code": "D",
+          "title": "评估建议",
+          "target": "neimenggu",
+          "paper": "league",
+          "target_name": "内蒙古盟市以上",
+          "role": "内蒙古盟市以上机关",
+          "doc_type": "评估建议",
+          "category": "sl_duice",
+          "question": "市级部门准备决定是否扩大试点。拟一份评估建议，写清比较方法、指标和推广条件。限 200 字。",
+          "limit": 200,
+          "reference_answer": "按居住密度、线路距离分组选取试点与相近非试点嘎查，比较试行前后同类时段，注明节假日影响。记录空驶里程占比、漏收点次占比和平均响应时长，走访老年牧户核对代报可用性。同步核算排班和人工成本，抽查线上记录与司机班表。收运可靠、服务可及且成本可承受的地区分批推广，其他地区先调整线路与信息同步办法。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "D1", "name": "分组和可比时段", "full": 3, "evidence_paragraphs": ["p1", "p4"], "evidence_quote": "对空驶、漏收和群众体验开展比较", "capability": "评估设计", "missing_example": "按居住密度分组，比较试行前后同类时段", "acceptable": ["分组", "相近对照", "可比时段"], "groups": [["居住密度", "分组"], ["相近", "非试点", "对照"], ["试行前后", "同类时段", "时段"]]},
+            {"id": "D2", "name": "结果指标", "full": 3, "evidence_paragraphs": ["p4"], "evidence_quote": "对空驶、漏收和群众体验开展比较", "capability": "指标设计", "missing_example": "记录空驶占比、漏收占比和平均响应时长", "acceptable": ["空驶", "漏收", "响应时长"], "groups": [["空驶"], ["漏收"], ["响应", "时长"]]},
+            {"id": "D3", "name": "成本与可及性", "full": 2, "evidence_paragraphs": ["p2", "p4"], "evidence_quote": "一些老人仍不知道什么时候收运", "capability": "群众体验", "missing_example": "核算排班和人工成本，走访老年牧户核对代报可用性", "acceptable": ["成本", "老年牧户", "代报可用"], "groups": [["成本"], ["老年", "代报", "可及", "走访"]]},
+            {"id": "D4", "name": "推广条件", "full": 2, "evidence_paragraphs": ["p2", "p4"], "evidence_quote": "对空驶、漏收和群众体验开展比较", "capability": "推广条件", "missing_example": "抽查线上记录与司机班表，条件成熟地区分批推广", "acceptable": ["抽查核对", "分批推广", "调整线路"], "groups": [["抽查", "班表", "核对"], ["推广", "分批", "条件"]]}
+          ]
+        },
+        {
+          "id": "waste-E",
+          "code": "E",
+          "title": "牧户通知",
+          "target": "neimenggu",
+          "paper": "county",
+          "target_name": "内蒙古旗县以下",
+          "role": "内蒙古旗县以下机关",
+          "doc_type": "牧户通知",
+          "category": "sl_yingyongwen",
+          "question": "以苏木工作人员身份，为牧户写一则试行通知，讲清何时报量、怎样查班次、漏收找谁。限 150 字。",
+          "limit": 150,
+          "reference_answer": "关于试行垃圾收运新安排的通知\n各位牧户：下周起试行四周。请于每周一 18 时前用小程序报量，操作不便可请嘎查联络员代报。每周二请查看村务栏或微信群公布的清运时间、地点。临时变化由联络员电话通知。如遇漏收，请联系联络员登记，车队核实后答复。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "E1", "name": "试行时间和周期", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "苏木决定从下周起试行四周", "capability": "写清办理期限", "missing_example": "下周起试行四周", "acceptable": ["下周起", "试行四周"], "groups": [["下周"], ["试行"], ["四周"]]},
+            {"id": "E2", "name": "截止时间和双渠道", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "每周一 18 时前，牧户可以在小程序上报量，也可请嘎查联络员代报", "capability": "办理渠道", "missing_example": "每周一 18 时前用小程序报量，操作不便可请嘎查联络员代报", "acceptable": ["周一18时前", "小程序", "联络员代报"], "groups": [["周一", "18"], ["小程序"], ["代报"]]},
+            {"id": "E3", "name": "班次发布和变动通知", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "每周二由联络员在村务栏和微信群公布收运时间、地点，临时变化由联络员电话通知", "capability": "信息发布", "missing_example": "每周二查看村务栏或微信群，临时变化由联络员电话通知", "acceptable": ["村务栏或微信群", "临时变化电话通知"], "groups": [["村务栏", "微信群"], ["电话"]]},
+            {"id": "E4", "name": "漏收登记及答复", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "漏收由联络员登记，车队核实后答复", "capability": "交代反馈对象", "missing_example": "如遇漏收，请联系联络员登记，车队核实后答复", "acceptable": ["漏收", "联络员登记", "车队核实答复"], "groups": [["漏收"], ["登记"], ["核实", "答复"]]}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "farmland",
+      "title": "高标准农田与管护",
+      "summary": "独立复测材料：从建设移交转向验收、管护与反馈，五种岗位任务分别加载独立清单。",
+      "review_date": "2026-12-28",
+      "source": {
+        "title": "高标准农田建设政策解读",
+        "publisher": "内蒙古自治区人民政府",
+        "url": "https://www.nmg.gov.cn/zwgk/zcjd/jmwd/202610/t20261026_2969426.html",
+        "source_type": "original_simulation",
+        "note": "材料、角色、时间、数据与参考作答均为原创模拟教学示例，政策资料仅用于核对背景。"
+      },
+      "abilities": ["提取责任主体", "写清办理期限", "交代反馈对象", "证据核对"],
+      "material": {
+        "id": "farmland-m1",
+        "version": 1,
+        "title": "独立复测：灌溉设施交付后，谁来修",
+        "paragraphs": [
+          {"id": "p1", "label": "材料一", "text": "乙旗三个项目区已完成节水灌溉设施移交。村民发现，有的闸门交付后很快就出现渗漏。施工方按设备编号登记，村民只会说「东渠第二座闸」，报修人员常要来回打电话找位置。两处项目的移交清单上也没写管护联系人。"},
+          {"id": "p2", "label": "材料二", "text": "旗里抽查发现，甲村用报修次数衡量管护水平，报得越少排名越高。乙村张贴了设备位置图和联系人，报修数量上升，平均停水时长却缩短了。偏远村信号不稳定，部分村民反映在线提交后不知道是否受理。"},
+          {"id": "p3", "label": "材料三", "text": "下周一起试行一个月。村民可打村务栏上的服务电话，或到村委会找值班员登记。登记时说明渠段、附近地标和故障现象。值班员对照位置图补齐设备编号，当天转交管护站。管护站在两个工作日内联系报修人，告知处理安排。遇到大面积停水，值班员立即电话上报管护站。"},
+          {"id": "p4", "label": "材料四", "text": "有人反映承包单位擅自更换设备，附上一张没有编号的照片。受理人员应登记线索、核对职责，按职责核查合同和移交记录，必要时移送并告知办理去向。承包单位愿提供出库记录。市里拟比较不同项目区的试点效果，决定是否扩大试点。"}
+        ]
+      },
+      "tasks": [
+        {
+          "id": "farmland-A",
+          "code": "A",
+          "title": "原因与推广",
+          "target": "guokao",
+          "paper": "provincial",
+          "target_name": "国考省级以上",
+          "role": "国考中央机关及其省级直属机构综合管理类",
+          "doc_type": "原因与推广",
+          "category": "sl_fenxi",
+          "question": "分析设施交付后服务不畅的原因，提出推广建议。限 220 字。",
+          "limit": 220,
+          "reference_answer": "位置俗称与设备编号无法对应，移交责任不清，导致报修反复核实。偏远村网络不稳、反馈缺失，单看报修次数还会抑制问题上报。建议建立地标与设备编号对照图，移交时明确管护联系人，提供电话和现场登记，限时反馈处理安排。推广前按项目条件比较停水时长、实际修复情况和群众体验。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "FA1", "name": "编号与移交责任", "full": 3, "evidence_paragraphs": ["p1"], "evidence_quote": "施工方按设备编号登记，村民只会说「东渠第二座闸」", "capability": "提取责任主体", "missing_example": "位置俗称与设备编号无法对应，移交责任不清", "acceptable": ["位置俗称", "设备编号", "移交责任"], "groups": [["俗称", "位置"], ["编号"], ["移交", "责任"]]},
+            {"id": "FA2", "name": "渠道和反馈", "full": 2, "evidence_paragraphs": ["p2"], "evidence_quote": "偏远村信号不稳定，部分村民反映在线提交后不知道是否受理", "capability": "交代反馈对象", "missing_example": "提供电话和现场登记，限时反馈处理安排", "acceptable": ["电话", "现场登记", "反馈受理"], "groups": [["电话", "现场", "登记"], ["反馈", "告知", "受理"]]},
+            {"id": "FA3", "name": "考核误导", "full": 2, "evidence_paragraphs": ["p2"], "evidence_quote": "甲村用报修次数衡量管护水平，报得越少排名越高", "capability": "问题识别", "missing_example": "单看报修次数会抑制问题上报", "acceptable": ["报修次数", "排名", "抑制上报"], "groups": [["报修次数", "报修数量"], ["排名", "抑制", "误导"]]},
+            {"id": "FA4", "name": "对应措施与推广", "full": 3, "evidence_paragraphs": ["p1", "p2", "p4"], "evidence_quote": "市里拟比较不同项目区的试点效果", "capability": "对策设计", "missing_example": "建立地标与编号对照图，移交明确管护联系人，比较停水时长和群众体验", "acceptable": ["对照图", "管护联系人", "比较推广"], "groups": [["对照图", "位置图", "地标"], ["限时", "时限"], ["比较", "停水时长", "体验", "条件"]]}
+          ]
+        },
+        {
+          "id": "farmland-B",
+          "code": "B",
+          "title": "报修执行清单",
+          "target": "guokao",
+          "paper": "city",
+          "target_name": "国考市地级",
+          "role": "国考市（地）级及以下直属机构综合管理类",
+          "doc_type": "执行清单",
+          "category": "sl_yingyongwen",
+          "question": "给村委会和管护站拟一份报修执行清单。限 180 字。",
+          "limit": 180,
+          "reference_answer": "①村委会公布位置图、服务电话和值班安排。②值班员接听电话或当面登记渠段、地标和故障，核对设备编号。③普通报修当天转管护站，大面积停水立即电话上报。④管护站在两个工作日内联系报修人告知安排。⑤留存联络及处置记录，定期抽查回访。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "FB1", "name": "受理渠道及信息", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "村民可打村务栏上的服务电话，或到村委会找值班员登记", "capability": "办理渠道", "missing_example": "公布位置图和服务电话，值班员接听或当面登记渠段、地标、故障", "acceptable": ["位置图", "服务电话", "渠段地标故障"], "groups": [["公布", "位置图"], ["电话", "值班"], ["渠段", "地标", "故障"]]},
+            {"id": "FB2", "name": "编号和转交时限", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "值班员对照位置图补齐设备编号，当天转交管护站", "capability": "写清办理期限", "missing_example": "值班员对照位置图补齐设备编号，当天转交管护站", "acceptable": ["补齐编号", "当天转交", "管护站"], "groups": [["编号"], ["当天", "转交"], ["管护站"]]},
+            {"id": "FB3", "name": "紧急上报", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "遇到大面积停水，值班员立即电话上报管护站", "capability": "应急处理", "missing_example": "大面积停水立即电话上报管护站", "acceptable": ["大面积停水", "立即电话上报"], "groups": [["大面积停水"], ["立即", "上报"]]},
+            {"id": "FB4", "name": "联系及反馈", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "管护站在两个工作日内联系报修人，告知处理安排", "capability": "交代反馈对象", "missing_example": "两个工作日内联系报修人告知安排，留存记录并抽查回访", "acceptable": ["两个工作日", "联系告知", "记录回访"], "groups": [["两个工作日"], ["联系", "告知"], ["记录", "回访"]]}
+          ]
+        },
+        {
+          "id": "farmland-C",
+          "code": "C",
+          "title": "换件举报处理",
+          "target": "guokao",
+          "paper": "enforcement",
+          "target_name": "国考行政执法",
+          "role": "国考行政执法类",
+          "doc_type": "线索处理",
+          "category": "sl_duice",
+          "question": "说明如何处理换件举报，并拟一句对企业的回应。限 180 字。",
+          "limit": 180,
+          "reference_answer": "登记举报及照片来源，说明现有照片缺编号。核对职责，按职责调取合同、移交清单和出库记录，听取企业说明，核对实物，必要时移送并告知去向。可回应：「我们正在核对设备与交接记录，请提供相应出库凭证，核实后会按程序反馈。」",
+          "checklist_version": 1,
+          "items": [
+            {"id": "FC1", "name": "线索和证据局限", "full": 2, "evidence_paragraphs": ["p4"], "evidence_quote": "有人反映承包单位擅自更换设备，附上一张没有编号的照片", "capability": "证据核对", "missing_example": "登记举报及照片来源，说明现有照片缺编号", "acceptable": ["登记举报", "照片来源", "缺编号"], "groups": [["登记"], ["照片"], ["编号"]]},
+            {"id": "FC2", "name": "职责及移送", "full": 3, "evidence_paragraphs": ["p4"], "evidence_quote": "受理人员应登记线索、核对职责，按职责核查合同和移交记录，必要时移送并告知办理去向", "capability": "提取责任主体", "missing_example": "核对职责，调取合同和移交记录，必要时移送并告知去向", "acceptable": ["核对职责", "合同移交记录", "移送去向"], "groups": [["职责"], ["合同", "移交", "清单"], ["移送", "去向"]]},
+            {"id": "FC3", "name": "多源核实", "full": 3, "evidence_paragraphs": ["p4"], "evidence_quote": "承包单位愿提供出库记录", "capability": "证据核对", "missing_example": "调取出库记录，听取企业说明，核对实物", "acceptable": ["出库记录", "听取说明", "核对实物"], "groups": [["出库", "凭证", "记录"], ["听取", "企业说明"], ["实物", "核对"]]},
+            {"id": "FC4", "name": "企业回应", "full": 2, "evidence_paragraphs": ["p4"], "evidence_quote": "承包单位愿提供出库记录", "capability": "沟通回应", "missing_example": "回应正在核对设备与交接记录，请提供出库凭证并按程序反馈", "acceptable": ["回应", "出库凭证", "按程序反馈"], "groups": [["回应", "说明"], ["凭证", "出库"], ["核实", "反馈", "程序"]]}
+          ]
+        },
+        {
+          "id": "farmland-D",
+          "code": "D",
+          "title": "试点评估建议",
+          "target": "neimenggu",
+          "paper": "league",
+          "target_name": "内蒙古盟市以上",
+          "role": "内蒙古盟市以上机关",
+          "doc_type": "评估建议",
+          "category": "sl_duice",
+          "question": "拟试点评估建议，说明如何判断成效。限 200 字。",
+          "limit": 200,
+          "reference_answer": "选取设施规模、位置与网络条件相近的项目区作对照，比较同一灌溉阶段试行前后的停水时长、按时联系率和实际修复率。抽查电话及现场登记是否可用，回访偏远村用户。结合设备故障和渠道畅通程度解释报修量变化，权衡管护成本后分区推广。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "FD1", "name": "可比对象和时期", "full": 3, "evidence_paragraphs": ["p2", "p4"], "evidence_quote": "市里拟比较不同项目区的试点效果，决定是否扩大试点", "capability": "评估设计", "missing_example": "选取条件相近项目区对照，比较同一灌溉阶段试行前后", "acceptable": ["相近对照", "同一灌溉阶段", "试行前后"], "groups": [["相近", "分组", "对照"], ["同一灌溉阶段", "时段"], ["试行前后", "前后"]]},
+            {"id": "FD2", "name": "时长、联系和修复", "full": 3, "evidence_paragraphs": ["p2", "p3"], "evidence_quote": "平均停水时长却缩短了", "capability": "指标设计", "missing_example": "比较停水时长、按时联系率和实际修复率", "acceptable": ["停水时长", "按时联系率", "实际修复率"], "groups": [["停水时长"], ["按时联系率", "联系率"], ["修复率", "实际修复"]]},
+            {"id": "FD3", "name": "报修量解释", "full": 2, "evidence_paragraphs": ["p2"], "evidence_quote": "报修数量上升，平均停水时长却缩短了", "capability": "问题分析", "missing_example": "结合设备故障和渠道畅通程度解释报修量变化", "acceptable": ["报修量变化", "故障", "渠道畅通"], "groups": [["报修量"], ["故障", "渠道", "解释"]]},
+            {"id": "FD4", "name": "体验和推广条件", "full": 2, "evidence_paragraphs": ["p2", "p4"], "evidence_quote": "偏远村信号不稳定", "capability": "群众体验", "missing_example": "回访偏远村用户，权衡管护成本后分区推广", "acceptable": ["回访偏远村", "成本", "分区推广"], "groups": [["回访", "偏远"], ["成本"], ["推广", "分批", "分区"]]}
+          ]
+        },
+        {
+          "id": "farmland-E",
+          "code": "E",
+          "title": "村民报修通知",
+          "target": "neimenggu",
+          "paper": "county",
+          "target_name": "内蒙古旗县以下",
+          "role": "内蒙古旗县以下机关",
+          "doc_type": "村民通知",
+          "category": "sl_yingyongwen",
+          "question": "向村民写一则试行报修通知。限 150 字。",
+          "limit": 150,
+          "reference_answer": "灌溉设施报修通知：下周一起试行一个月。请拨打村务栏上的服务电话或到村委会找值班员，说明渠段、附近地标和故障现象。遇大面积停水请及时说明，值班员立即上报。管护站将在两个工作日内联系您，告知处理安排。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "FE1", "name": "起始时间和周期", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "下周一起试行一个月", "capability": "写清办理期限", "missing_example": "下周一起试行一个月", "acceptable": ["下周一起", "试行一个月"], "groups": [["下周"], ["试行"], ["一个月"]]},
+            {"id": "FE2", "name": "电话与现场两种渠道", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "村民可打村务栏上的服务电话，或到村委会找值班员登记", "capability": "办理渠道", "missing_example": "拨打服务电话或到村委会找值班员登记", "acceptable": ["服务电话", "村委会值班员", "登记"], "groups": [["电话"], ["村委会", "值班员"], ["登记", "说明"]]},
+            {"id": "FE3", "name": "报修信息和紧急处理", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "登记时说明渠段、附近地标和故障现象", "capability": "应急处理", "missing_example": "说明渠段、地标和故障，大面积停水立即上报", "acceptable": ["渠段地标故障", "大面积停水", "立即上报"], "groups": [["渠段", "地标", "故障"], ["大面积停水"], ["上报", "值班员"]]},
+            {"id": "FE4", "name": "联系时限与内容", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "管护站在两个工作日内联系报修人，告知处理安排", "capability": "交代反馈对象", "missing_example": "两个工作日内联系您，告知处理安排", "acceptable": ["两个工作日", "联系告知", "处理安排"], "groups": [["两个工作日"], ["联系", "告知", "处理安排"]]}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tourism",
+      "title": "文旅服务与客流引导",
+      "summary": "把客流数据转成可执行的现场服务安排，训练统计结论与现场回应。",
+      "review_date": "2026-12-28",
+      "source": {
+        "title": "旅游为民与游客体验发布会",
+        "publisher": "内蒙古自治区人民政府",
+        "url": "https://www.nmg.gov.cn/zwgk/xwfb/202612/t20261221_2993066.html",
+        "source_type": "original_simulation",
+        "note": "材料、数据、角色与参考作答均为原创模拟教学示例，政策资料仅用于核对背景。"
+      },
+      "abilities": ["统计结论", "现场服务安排", "交代反馈对象"],
+      "material": {
+        "id": "tourism-m1",
+        "version": 1,
+        "title": "假期景区客流与现场服务",
+        "paragraphs": [
+          {"id": "p1", "label": "材料一", "text": "某旗草原景区去年假期接待游客 40 万人次，其中接驳车服务 10 万人次；今年同期接待 50 万人次，其中接驳车服务 16 万人次。景区入口和核心观景点在上午十点至下午两点出现排队高峰。"},
+          {"id": "p2", "label": "材料二", "text": "游客反映，接驳车班次信息只在入口电子屏显示，队伍排到广场后看不到；部分老年游客不会使用扫码购票，现场缺少人工引导。周边牧民反映，游客车辆随意停放，影响草场通行。"},
+          {"id": "p3", "label": "材料三", "text": "旗文旅局准备在下一个假期前改进服务：在入口、停车场和观景台设置分时客流提示牌；增开区间摆渡车，并在高峰时段安排志愿者引导；为老年游客保留人工售票和现金通道。"},
+          {"id": "p4", "label": "材料四", "text": "有游客投诉景区商户价格标示不清。值班人员应登记投诉内容、核对商户经营记录，向游客反馈处理进度；涉及其他部门职责的，及时移送并告知去向。下一步拟比较各景区客流引导措施的效果，决定是否推广。"}
+        ]
+      },
+      "tasks": [
+        {
+          "id": "tourism-B",
+          "code": "B",
+          "title": "客流分析与现场服务安排",
+          "target": "guokao",
+          "paper": "city",
+          "target_name": "国考市地级",
+          "role": "国考市（地）级及以下直属机构综合管理类",
+          "doc_type": "服务安排",
+          "category": "sl_duice",
+          "question": "结合材料，分析景区假期服务存在的主要问题，并提出下一个假期的现场服务安排。限 200 字。",
+          "limit": 200,
+          "reference_answer": "假期游客由 40 万人次增至 50 万人次，接驳车服务由 10 万人次增至 16 万人次，增长 60%，高峰集中在上午十点至下午两点。入口电子屏信息在排队区看不到，老年游客扫码购票困难。建议设置分时客流提示牌，高峰增开摆渡车并安排志愿者引导，保留人工售票和现金通道；规范停车秩序，投诉登记后及时反馈，涉及其他部门移送并告知去向。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "TB1", "name": "客流与接驳数据", "full": 3, "evidence_paragraphs": ["p1"], "evidence_quote": "今年同期接待 50 万人次，其中接驳车服务 16 万人次", "capability": "统计结论", "missing_example": "游客由 40 万增至 50 万，接驳车由 10 万增至 16 万，增长 60%", "acceptable": ["40万50万", "10万16万", "增长60%"], "groups": [["40", "50"], ["10", "16"], ["60%", "增长"], ["高峰", "上午"]]},
+            {"id": "TB2", "name": "信息与引导短板", "full": 3, "evidence_paragraphs": ["p2"], "evidence_quote": "接驳车班次信息只在入口电子屏显示，队伍排到广场后看不到", "capability": "问题识别", "missing_example": "入口电子屏排队区看不到，老年游客扫码购票困难", "acceptable": ["入口电子屏", "排队看不到", "老年扫码困难"], "groups": [["电子屏", "入口"], ["排队", "看不到"], ["扫码", "老年"], ["人工", "志愿者"]]},
+            {"id": "TB3", "name": "现场服务安排", "full": 2, "evidence_paragraphs": ["p3"], "evidence_quote": "在入口、停车场和观景台设置分时客流提示牌", "capability": "对策设计", "missing_example": "设置分时提示牌，高峰增开摆渡车和志愿者，保留人工售票现金通道", "acceptable": ["分时提示牌", "摆渡车志愿者", "人工售票现金"], "groups": [["提示牌", "分时"], ["摆渡车", "增开"], ["志愿者", "引导"], ["人工售票", "现金"]]},
+            {"id": "TB4", "name": "秩序与反馈", "full": 2, "evidence_paragraphs": ["p2", "p4"], "evidence_quote": "值班人员应登记投诉内容、核对商户经营记录，向游客反馈处理进度", "capability": "交代反馈对象", "missing_example": "规范停车秩序，投诉登记后及时反馈，涉及其他部门移送告知去向", "acceptable": ["规范停车", "投诉登记", "反馈移送"], "groups": [["停车", "草场"], ["登记", "投诉"], ["反馈", "移送"]]}
+          ]
+        },
+        {
+          "id": "tourism-E",
+          "code": "E",
+          "title": "现场回应与游客提示",
+          "target": "neimenggu",
+          "paper": "county",
+          "target_name": "内蒙古旗县以下",
+          "role": "内蒙古旗县以下机关",
+          "doc_type": "游客提示",
+          "category": "sl_yingyongwen",
+          "question": "以旗文旅局值班人员身份，写一则假期景区服务提示，说明高峰分流、购票协助和投诉渠道。限 150 字。",
+          "limit": 150,
+          "reference_answer": "假期景区服务提示：上午十点至下午两点为客流高峰，请关注入口分时提示牌，可乘区间摆渡车并听从志愿者引导。老年游客可到人工售票窗口使用现金购票。请将车辆停放在停车场，勿驶入草场。遇到价格等问题可向值班人员投诉，我们将登记并反馈处理进度，涉及其他部门及时移送。",
+          "checklist_version": 1,
+          "items": [
+            {"id": "TE1", "name": "高峰分流", "full": 3, "evidence_paragraphs": ["p1", "p3"], "evidence_quote": "景区入口和核心观景点在上午十点至下午两点出现排队高峰", "capability": "现场安排", "missing_example": "上午十点至下午两点为高峰，关注分时提示牌，乘摆渡车并听从志愿者引导", "acceptable": ["上午十点至下午两点", "分时提示牌", "摆渡车志愿者"], "groups": [["上午", "十点", "下午两点", "高峰"], ["提示牌", "分时"], ["摆渡车", "志愿者"]]},
+            {"id": "TE2", "name": "购票协助", "full": 3, "evidence_paragraphs": ["p3"], "evidence_quote": "为老年游客保留人工售票和现金通道", "capability": "群众服务", "missing_example": "老年游客可到人工售票窗口使用现金购票", "acceptable": ["人工售票", "现金", "老年"], "groups": [["人工售票", "现金"], ["老年"], ["志愿者", "引导", "窗口"]]},
+            {"id": "TE3", "name": "停车与秩序", "full": 2, "evidence_paragraphs": ["p2"], "evidence_quote": "游客车辆随意停放，影响草场通行", "capability": "现场安排", "missing_example": "请将车辆停放在停车场，勿驶入草场", "acceptable": ["停车场", "勿驶入草场"], "groups": [["停车场", "停车"], ["草场", "通行"]]},
+            {"id": "TE4", "name": "投诉渠道与反馈", "full": 2, "evidence_paragraphs": ["p4"], "evidence_quote": "值班人员应登记投诉内容、核对商户经营记录，向游客反馈处理进度", "capability": "交代反馈对象", "missing_example": "可向值班人员投诉，我们将登记并反馈进度，涉及其他部门及时移送", "acceptable": ["投诉", "登记", "反馈移送"], "groups": [["投诉"], ["登记"], ["反馈", "移送"]]}
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -56,6 +56,7 @@ from . import (
     shenlun_notes,
     speedcalc,
     sync_webdav,
+    topics_service,
     variant,
     wordfill,
     xingce_notes,
@@ -3071,7 +3072,8 @@ async def api_essay_grade(b: EssayGradeIn):
                 score=parsed["score"], level=parsed.get("level", ""),
                 points_json=json.dumps(parsed["points"], ensure_ascii=False),
                 dims_json=json.dumps(parsed["dims"], ensure_ascii=False),
-                rewrite_json=json.dumps(parsed["rewrite"], ensure_ascii=False))
+                rewrite_json=json.dumps(parsed["rewrite"], ensure_ascii=False),
+                source=ref_origin)
             # L3：失分点入复习队列。批改记录已落库，这一步失败不能吞掉结果，
             # 否则用户白等一次模型调用。
             try:
@@ -3092,7 +3094,8 @@ async def api_essay_grade(b: EssayGradeIn):
             yield _sse(ev)
             yield _sse({"type": "saved", "text": str(gid)})
         elif raw:
-            gid = db.save_essay_grade(b.category, b.question, b.answer, total, raw)
+            gid = db.save_essay_grade(
+                b.category, b.question, b.answer, total, raw, source=ref_origin)
             yield _sse({"type": "fallback", "text": raw,
                         "reference_origin": ref_origin})
             yield _sse({"type": "saved", "text": str(gid)})
@@ -3139,6 +3142,84 @@ def api_essay_weak_review(b: EssayWeakReviewIn):
 def api_essay_trend(category: str = "", limit: int = 30):
     """历史提分曲线：按题型（可选）返回历次批改得分率。"""
     return {"items": db.essay_score_trend(category, limit)}
+
+
+# ---------------- EXAM-P1-001：内蒙古地方专题（同材五问） ----------------
+
+@app.get("/api/topics")
+def api_topics():
+    return topics_service.topic_list(load_settings())
+
+
+class TopicDraftIn(BaseModel):
+    task_id: str
+    topic_id: str = ""
+    content: str = ""
+    cursor_pos: int = 0
+    selected_paragraph: str = ""
+    panel: str = "answer"
+    scroll: dict = {}
+
+
+@app.get("/api/topics/drafts/{task_id}")
+def api_topic_draft_get(task_id: str):
+    return topics_service.get_draft(task_id)
+
+
+@app.post("/api/topics/drafts")
+def api_topic_draft_save(b: TopicDraftIn):
+    return topics_service.save_draft(b.model_dump())
+
+
+class TopicGradeIn(BaseModel):
+    task_id: str
+    answer: str = ""
+    submission_id: str = ""
+    mode: str = "local"
+    self_items: dict = {}
+    evidence_quotes: dict = {}
+    parent_submission_id: str = ""
+    revised_item_id: str = ""
+    hint_used: bool = False
+    force_full_review: bool = False
+
+
+@app.post("/api/topics/grade")
+def api_topic_grade(b: TopicGradeIn):
+    return topics_service.grade_topic(b.model_dump())
+
+
+class TopicEvidenceIn(BaseModel):
+    material_id: str = ""
+    task_id: str = ""
+    quote: str = ""
+    paragraph_id: str = ""
+
+
+@app.post("/api/topics/verify-evidence")
+def api_topic_verify_evidence(b: TopicEvidenceIn):
+    return topics_service.verify_evidence(b.model_dump())
+
+
+@app.get("/api/topics/grades/{gid}")
+def api_topic_grade_detail(gid: int):
+    out = topics_service.grade_detail(gid)
+    if not out:
+        raise HTTPException(404, "批改记录不存在")
+    return out
+
+
+@app.get("/api/topics/history")
+def api_topic_history(task_id: str = "", topic_id: str = "", limit: int = 50):
+    return topics_service.topic_history(task_id, topic_id, limit)
+
+
+@app.get("/api/topics/{topic_id}")
+def api_topic_detail(topic_id: str):
+    out = topics_service.topic_detail(topic_id, load_settings())
+    if not out:
+        raise HTTPException(404, "专题不存在")
+    return out
 
 
 # ---------------- 面试模块（功能 2.3） ----------------

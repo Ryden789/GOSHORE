@@ -1749,3 +1749,11 @@ mark.nx-hit { background:rgba(176,124,36,.32); color:inherit; padding:0 1px; bor
 .attach-btn { padding:4px 11px; border:1px dashed var(--line); border-radius:7px; background:transparent; color:var(--ink-3); font-size:calc(11.5px * var(--fs)); cursor:pointer; }
 .attach-btn[data-busy] { opacity:.55; cursor:progress; }
 .attach-hint { font-size:calc(11px * var(--fs)); color:var(--ink-3); }
+
+/* ===== 同材五问 · 地方专题工作区（移动，EXAM-P1-001） ===== */
+.m-topic-para { padding:8px 10px; border:1px solid transparent; border-radius:8px; margin-bottom:8px; line-height:1.8; cursor:pointer; }
+.m-topic-para.active { background:var(--amber-soft); border-color:var(--amber); }
+.m-topic-item { border:1px solid var(--line); border-radius:10px; padding:9px 10px; margin-top:8px; background:var(--panel); }
+.m-topic-chips { display:flex; gap:6px; overflow-x:auto; padding-bottom:4px; }
+.m-topic-chips a { flex:0 0 auto; padding:5px 10px; border:1px solid var(--line); border-radius:14px; font-size:calc(12px * var(--fs)); color:var(--ink-2); text-decoration:none; background:var(--panel); }
+.m-topic-chips a.on { background:var(--indigo); border-color:var(--indigo); color:#fff; }
