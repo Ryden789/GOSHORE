@@ -360,96 +360,9 @@ function clearAllTimers() {
   activeTimers.length = 0;
 }
 
-/* UX-03 每日开门题提示：未完成今日开门题被拦截时，给出可读说明与「开始今日一题」直达入口。
-   保留原有「跳回首页 + 拦截受限路由」的逻辑，不改变受限页面集合与每日判定口径。
-   A11Y-02：补全模态焦点管理（打开时焦点移入 / Tab 在弹窗内循环 / Esc 等价于「稍后再说」/
-   关闭后焦点恢复），以及重复打开与监听清理；拦截范围、完成判定与抽题流程一字未动。 */
-function dailyDoorPrompt() {
-  if (document.getElementById("doorPrompt")) return;
-  // 记录触发弹窗前的活动元素，关闭时按原路返回焦点
-  const opener = document.activeElement;
-  const mask = document.createElement("div");
-  mask.className = "door-mask";
-  mask.id = "doorPrompt";
-  mask.innerHTML = `
-    <div class="door-card" role="dialog" aria-modal="true" aria-labelledby="doorT" aria-describedby="doorD">
-      <div class="door-emoji" aria-hidden="true">${UiIcon.svg("calendar", 30)}</div>
-      <h3 id="doorT">先完成今日开门一题</h3>
-      <p id="doorD">每日开门题是当天学习的第一步：做完它，其余学习功能（刷题 / 复习 / 错题…）才会解锁。
-        它只是当天的热身，<b>不等于</b>完成整个学习计划，也不影响复习排期。</p>
-      <div class="door-actions">
-        <button class="btn btn-ghost" id="doorLater">稍后再说</button>
-        <button class="btn btn-primary" id="doorGo">开始今日一题</button>
-      </div>
-    </div>`;
-  document.body.appendChild(mask);
-
-  let closed = false;
-  // 弹窗内当前可操作项（主按钮加载中会被禁用，此时只剩关闭项可达）
-  const focusables = () => $$("button", mask).filter(el => !el.disabled);
-
-  const close = () => {
-    if (closed) return;                    // 重复关闭保护（Esc / 遮罩 / 按钮可能连击）
-    closed = true;
-    document.removeEventListener("keydown", onKey, true);
-    mask.remove();
-    // 焦点恢复：原元素还在就回去；否则落到首页「今日一题」按钮，再不行落到主内容区
-    if (opener && opener.isConnected && opener !== document.body
-        && opener !== document.documentElement && typeof opener.focus === "function") {
-      try { opener.focus(); return; } catch (e) { /* 元素不可聚焦则继续兜底 */ }
-    }
-    const daily = document.getElementById("dailyGo");
-    if (daily) { daily.focus(); return; }
-    const v = document.getElementById("view");
-    if (v) { v.tabIndex = -1; v.focus(); }
-  };
-
-  // 捕获阶段拦截：保证 Tab 不会跑到遮罩后面的导航或页面按钮上
-  const onKey = e => {
-    if (e.key === "Escape") { e.preventDefault(); close(); return; }
-    if (e.key !== "Tab") return;
-    const items = focusables();
-    if (!items.length) return;
-    const first = items[0], last = items[items.length - 1];
-    const act = document.activeElement;
-    if (!mask.contains(act)) {             // 焦点已在弹窗外（含被禁用的主按钮把焦点交还 body）
-      e.preventDefault(); (e.shiftKey ? last : first).focus(); return;
-    }
-    if (e.shiftKey && act === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && act === last) { e.preventDefault(); first.focus(); }
-  };
-  document.addEventListener("keydown", onKey, true);
-
-  mask.addEventListener("click", e => { if (e.target === mask) close(); });
-  $("#doorLater", mask).onclick = close;
-  $("#doorGo", mask).onclick = async () => {
-    const b = $("#doorGo", mask);
-    b.disabled = true; b.textContent = "抽题中…";
-    // 主按钮禁用期间焦点会掉到 body，主动把焦点交给仍可用的关闭项
-    const later = $("#doorLater", mask);
-    if (later) later.focus();
-    try {
-      const r = await api("/api/paper", { n: 1 });
-      if (!r.ids.length) {
-        toast("题库暂不可用");
-        b.disabled = false; b.textContent = "开始今日一题"; b.focus(); return;
-      }
-      close();
-      runPaper(r.ids, { title: "每日一题", daily: true });
-    } catch (e) {
-      toast("组卷失败：" + e.message);
-      b.disabled = false; b.textContent = "开始今日一题"; b.focus();
-    }
-  };
-
-  // 焦点移入弹窗：默认落在「开始今日一题」，但绝不自动触发它
-  const go = $("#doorGo", mask);
-  if (go && !go.disabled) go.focus();
-  else { const later = $("#doorLater", mask); if (later) later.focus(); }
-}
-
 function route() {
   closeGuide(true);   // 引导蒙层只服务首页，切换页面即收起
+  clearHintBar();     // 操作速记只服务答题场景，切页即收起（不记为已看）
   inRun = false;
   DraftPaper.leave();   // N1：切页前把草稿强制落盘（放在 clearAllTimers 之前）
   clearAllTimers();   // 先清旧页面遗留的定时器，再渲染新页面
@@ -470,13 +383,7 @@ function route() {
     else a.removeAttribute("aria-current");
   });
   $("#mTitle").textContent = TITLES[name] || "上岸自习室";
-  // U-2 每日开门守卫：未做开门题时，学习类页面一律先回首页
-  // UX-03：把简短 toast 换成可读说明 + 「开始今日一题」直达入口（拦截与放行规则不变）
-  if (DAILY_DONE === false && DAILY_LOCKED.has(name)) {
-    dailyDoorPrompt();
-    location.hash = "#/home";
-    return;
-  }
+  // 每日一题为可选热身：不再拦截学习页面，用户可直接进入练习、复习或资料页
   // 游客提示条：游客身份且不在登录/注册页
   $("#guestBar").hidden = !(ME && ME.isGuest && !isAuth);
   window.scrollTo(0, 0);
@@ -496,20 +403,37 @@ function route() {
 }
 window.addEventListener("hashchange", route);
 
-/* U-8 操作速记条：每天首次出现，可关闭 */
+/* U-8 操作速记条：首次进入答题场景时出现，可关闭；关闭后焦点回到主内容 */
 function mountHintBar() {
   if (Pref.get("hintseen", "") === todayStr()) return;
+  if (document.querySelector(".hint-bar")) return;
+  const opener = document.activeElement;
   const bar = document.createElement("div");
   bar.className = "hint-bar";
+  bar.setAttribute("role", "status");
   bar.innerHTML = `<span>操作速记：点选项直接判分 → 自动下一题　·　蒙的　·　跳过　·　计时暂停</span>
-    <b id="hintClose">${UiIcon.svg("close", 14)}</b>`;
+    <button type="button" class="hint-close" id="hintClose" aria-label="关闭操作速记">${UiIcon.svg("close", 14)}</button>`;
   document.body.appendChild(bar);
   document.body.classList.add("hint-on");
   $("#hintClose", bar).onclick = () => {
     Pref.set("hintseen", todayStr());
-    bar.remove();
-    document.body.classList.remove("hint-on");
+    clearHintBar();
+    if (opener && opener.isConnected && opener !== document.body
+        && opener !== document.documentElement && typeof opener.focus === "function") {
+      try { opener.focus(); return; } catch (e) { /* 兜底到主内容 */ }
+    }
+    const v = document.getElementById("view");
+    if (v) {
+      v.tabIndex = -1;
+      try { v.focus({ preventScroll: true }); } catch (e) { v.focus(); }
+    }
   };
+}
+
+function clearHintBar() {
+  const bar = document.querySelector(".hint-bar");
+  if (bar) bar.remove();
+  document.body.classList.remove("hint-on");
 }
 
 async function boot() {
@@ -517,7 +441,6 @@ async function boot() {
   Theme.init();   // N5：把主题落到 <html>（<head> 内联脚本已先跑一次，这里是兜底 + 订阅系统切换）
   FontSize.init();   // N4：把字号/行高偏好落到 <html>
   FontFace.init();   // N9：把字体偏好落到 <html>
-  mountHintBar();
   // N2 学习提醒：先水合偏好再启动网页版轮询（APP 内 start() 会自动让位原生）
   await hydrateReminderPref();
   ReminderWeb.start();
@@ -544,11 +467,13 @@ $$("#tabbar a").forEach(a => a.addEventListener("click", () => {
 /* ---------- 做题运行状态与返回 ---------- */
 
 let inRun = false;
+let PENDING_CARDS_DUE = false;
 let runFrom = "";
 
 /** 退出做题流，回到来源页（默认刷题页） */
 function exitRun() {
   inRun = false;
+  clearHintBar();
   DraftPaper.leave();   // N1：离开做题页前把草稿强制落盘
   NoteBox.flush();      // G3：未保存的笔记先落库
   if (window.__goshorVolume) { try { delete window.__goshorVolume; } catch (e) { window.__goshorVolume = null; } }
@@ -1412,10 +1337,6 @@ function todayStr() {
 
 /* U-2 每日开门状态：null=尚未从服务器确认，true/false */
 let DAILY_DONE = null;
-const DAILY_LOCKED = new Set([
-  "training", "practice", "paper", "logic", "formula", "speed", "wordfill",
-  "cards", "review", "wrong", "marks", "exam", "shizheng",
-]);
 
 /* UX-02 首次使用与配置状态（移动端）：题库为空 / AI 未配置时给出说明与直达入口。
    只用已有数据（stats.doc_counts + /api/settings），可关闭（当天不再提示，走本地 Pref）。 */
@@ -1581,7 +1502,6 @@ function maybeOnboard() {
     return;
   }
   if (Pref.get("onboard_done", false)) return;
-  if (DAILY_DONE === false) return;   // 先完成开门题，避免引导指向被锁入口
   setTimeout(() => {
     if ((location.hash || "#/home") !== "#/home") return;
     if (!document.querySelector(".guide-mask")) openGuide();
@@ -1602,6 +1522,7 @@ async function renderLearningSummary() {
   const rankPct = nextAt
     ? Math.min(100, Math.round(totalGraded / nextAt * 100)) : 100;
   DAILY_DONE = s.today_answers > 0 || Pref.get("dskip", "") === todayStr();
+  const primaryAction = homePrimaryAction({ drafts, stats: s });
   // N2：首页也同步一次今日计划完成度（保证提醒判断不过期）
   if (pl && pl.summary) syncPlanState(pl.today, pl.summary.done, pl.summary.total);
   // G8：首页是最常打开的页，顺便把「考试日期 + 今日完成度」推给桌面小组件
@@ -1609,15 +1530,17 @@ async function renderLearningSummary() {
     pl && pl.summary ? pl.summary.total : 0);
   const focusMin = Math.round((s.today_focus || 0) / 60);
   view.innerHTML = `
+    ${homeCtaHtml(primaryAction, "card")}
     ${setupCard(s, cfg)}
     ${countdownBanner(s.exam_date, s.days_left)}
     ${draftCardHtml(drafts)}
 
     ${DAILY_DONE ? "" : `
-    <div class="card daily-door">
-      <div class="door-title">${UiIcon.html("calendar", 14)}每日一题 · 开门打卡</div>
-      <div class="muted">先完成今天的开门一题，其余功能才会解锁</div>
+    <div class="card daily-door" id="dailyCard">
+      <div class="door-title">${UiIcon.html("calendar", 14)}每日一题 · 可选热身</div>
+      <div class="muted">做完热身题更快进入状态；也可以跳过，直接去练习、复习或资料页。</div>
       <button class="btn btn-primary btn-block" id="dailyGo" style="margin-top:10px">抽今日一题</button>
+      <button class="btn btn-ghost btn-block" id="dailySkip" style="margin-top:8px">今天跳过</button>
     </div>`}
 
     <!-- 首页信息层级：1 个主入口 → 4 个常用入口 → 3 个次级链接 → 可折叠数据。
@@ -1690,22 +1613,87 @@ async function renderLearningSummary() {
       else runPaper(r.ids, { title: "每日一题", daily: true });
     } finally { dg.disabled = false; dg.textContent = "抽今日一题"; }
   };
+  const dskip = $("#dailySkip");
+  if (dskip) dskip.onclick = () => {
+    Pref.set("dskip", todayStr());
+    DAILY_DONE = true;
+    const card = $("#dailyCard");
+    if (card) card.remove();
+    toast("已跳过今日热身，可直接开始练习");
+  };
   bindDraftCard(view);   // N1：续做卡片「继续 / 放弃」
   $("#exportToday").onclick = () => showReportPreview(s);
   let recBusy = false;   // UX-04：连点不重复组卷
-  $("#recGo").onclick = async () => {
+  const runRecommend = async (btn) => {
     if (recBusy) return;
     recBusy = true;
+    const old = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "组卷中…"; }
     try {
       const r = await api("/api/paper/adaptive", { n: 15 });
-      if (!r.ids.length) return toast("题库暂无可用真题");
+      if (!r.ids.length) {
+        const msg = $("#homeCtaMsg");
+        if (msg) msg.textContent = "题库暂无可用真题，请先导入题库";
+        toast("题库暂无可用真题");
+        return;
+      }
       runPaper(r.ids, { title: "今日推荐练习" });
-    } catch (e) { toast("组卷失败：" + e.message); }
-    finally { recBusy = false; }
+    } catch (e) {
+      const msg = $("#homeCtaMsg");
+      if (msg) msg.textContent = "组卷失败，请重试";
+      toast("组卷失败：" + e.message);
+    } finally {
+      recBusy = false;
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+    }
   };
+  $("#recGo").onclick = () => runRecommend(null);
+  bindMobileHomeCta(primaryAction, runRecommend);
   maybeBackupGuide(s);
   maybeOnboard();   // 首次进首页自动分步引导；#/help 重播走 guide_replay 标记
   return {s,pl};
+}
+
+/* 手机首页主操作：一次点击进入对应任务；异步拉队列/组卷时防重复提交 */
+function bindMobileHomeCta(action, runRecommend) {
+  const btn = $("#homeCtaBtn");
+  if (!btn) return;
+  const msg = $("#homeCtaMsg");
+  let busy = false;
+  btn.onclick = async () => {
+    if (busy) return;
+    if (msg) msg.textContent = "";
+    if (action.kind === "draft") { draftResume(action.scope); return; }
+    if (action.kind === "import") { location.hash = "#/import"; return; }
+    if (action.kind === "cards") { PENDING_CARDS_DUE = true; location.hash = "#/cards"; return; }
+    if (action.kind === "recommend") { runRecommend(btn); return; }
+    if (action.kind === "review") {
+      busy = true;
+      const old = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "正在准备…";
+      try {
+        const r = await api("/api/reviews");
+        const items = r.items || [];
+        if (!items.length) {
+          if (msg) msg.textContent = "今天没有到期错题，已刷新";
+          route();
+          return;
+        }
+        runPaper(items.map(i => i.id), {
+          title: `今日复习（${items.length}）`,
+          exitHash: "#/home",
+          onFinish: markReviewDone,
+        });
+      } catch (e) {
+        if (msg) msg.textContent = "加载失败，请重试";
+        toast("加载失败：" + e.message);
+      } finally {
+        busy = false;
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+      }
+    }
+  };
 }
 
 /* 备份导出：App 内优先调起系统分享，浏览器环境回退为 HTTP 下载 */
@@ -1891,6 +1879,9 @@ async function renderPractice(auto = "") {
           return `<span class="chip" data-m="${esc(m)}">${st ? `<i class="heat-dot ${heatCls(st.rate)}"></i>` : ""}${esc(m)}</span>`;
         }).join("")}
       </div>
+      <div class="cfg-label" style="margin:12px 0 6px">考点（可选）</div>
+      <input type="search" id="pKaodian" class="m-input" autocomplete="off"
+             placeholder="如：图形推理 / 增长量" style="width:100%">
       <div style="display:flex;gap:8px;margin-top:12px">
         <span class="chip" data-n="5">5 题</span>
         <span class="chip on" data-n="10">10 题</span>
@@ -1905,6 +1896,7 @@ async function renderPractice(auto = "") {
         <span class="chip" id="examChip" data-exam="1">考场模式</span>
       </div>
       <div class="muted" style="font-size:calc(12px * var(--fs));margin:8px 0 0">考场模式＝标准化答题卡 + 交卷统一判分（可选限时）</div>
+      <div id="pMsg" class="practice-quick-msg" role="status" aria-live="polite"></div>
       <div style="margin-top:14px"><button class="btn btn-primary btn-block" id="pGo">开始组卷</button></div>
     </div>
     <div class="card">
@@ -1980,12 +1972,19 @@ async function renderPractice(auto = "") {
 
   $("#pGo").onclick = async () => {
     const btn = $("#pGo");
+    if (btn.disabled) return;
+    const msg = $("#pMsg");
+    if (msg) msg.textContent = "";
     btn.disabled = true; btn.textContent = "抽题中…";
     try {
       const path = pmode === "adaptive" ? "/api/paper/adaptive"
         : pmode === "sequential" ? "/api/paper/sequential" : "/api/paper";
-      const r = await api(path, { module: mod, n });
-      if (!r.ids.length) return toast("该范围暂无真题");
+      const kaodian = (($("#pKaodian") || {}).value || "").trim();
+      const r = await api(path, { module: mod, kaodian, n });
+      if (!r.ids.length) {
+        if (msg) msg.textContent = "该范围暂无真题，请调整模块、考点或题量后再试";
+        return toast("该范围暂无真题");
+      }
       // 题库凑不满时后端会从「同考点大类 → 同模块 → 全库」补真题（不 AI 生成）
       const want = r.requested || r.ids.length;
       if (typeof r.strict_pool === "number" && r.strict_pool < want && r.ids.length >= want) {
@@ -1995,8 +1994,11 @@ async function renderPractice(auto = "") {
       runPaper(r.ids, pExam
         ? { title: "考场模式", examMode: true, minutes: pMin }
         : { title: mod ? `${mod} · ${label} ${n}题` : `${label} ${n} 题` });
+    } catch (e) {
+      if (msg) msg.textContent = "组卷失败，请重试";
+      toast("组卷失败：" + e.message);
     } finally {
-      btn.disabled = false; btn.textContent = "开始组卷";
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = "开始组卷"; }
     }
   };
 
@@ -2355,6 +2357,7 @@ async function runPaper(ids, opt = {}) {
     if (swipeOn) detachSwipe = SwipePaging.attach(view, { onPrev: () => go(-1), onNext: () => go(1) });
     if (volumeOn) SwipePaging.volumeHook(() => go(-1), () => go(1));
     persist();
+    mountHintBar();
   }
 
   /** 已判题的解析框（正常作答与草稿还原共用，避免两处文案漂移） */
@@ -2407,6 +2410,7 @@ ${rawHtml(String(d.official || "（暂无解析）").slice(0, 4000))}</div>
     if (finished) return; finished = true;
     clearInterval(timerH);
     Pomo.unmount();
+    clearHintBar();
     if (exam) {
       // 未答二次确认（N1：恢复的过期草稿已到点，直接结算不再打扰）
       const blank = answers.filter(x => !(x && x.sel)).length;
@@ -2527,6 +2531,7 @@ function runFormula(items, cfg) {
       <button class="btn btn-ghost btn-block" id="fSkipBtn">${UiIcon.html("next", 14)}跳过本题（不计对错）</button>
       <div id="anaBox"></div>`;
     animIn(view);
+    mountHintBar();
     $("#runExit").onclick = exitRun;
     $("#fSkipBtn").onclick = () => {
       details[cur] = { skip: true, type: it.type, ms: Date.now() - qStart };
@@ -2613,10 +2618,19 @@ async function renderReview() {
 /* 今日复习：到期列表 + 重做 */
 async function drawDue(box, tok) {
   box.innerHTML = `<div class="empty">加载中…</div>`;
-  const [r, dash, weak] = await Promise.all([
-    api("/api/reviews"), api("/api/review/dashboard"),
-    api("/api/essay/weak?due_only=1&limit=50").catch(() => ({ items: [] })),
-  ]);
+  let r, dash, weak;
+  try {
+    [r, dash, weak] = await Promise.all([
+      api("/api/reviews"), api("/api/review/dashboard"),
+      api("/api/essay/weak?due_only=1&limit=50").catch(() => ({ items: [] })),
+    ]);
+  } catch (e) {
+    if (!live(box, tok, reviewToken)) return;
+    box.innerHTML = `<div class="card"><h3>今日复习加载失败</h3><p class="muted">${esc((e && e.message) || "请稍后重试")}</p><button class="btn btn-primary btn-block" id="rvRetry">重试</button></div>`;
+    const rb = $("#rvRetry");
+    if (rb) rb.onclick = () => { const nt = ++reviewToken; drawDue(box, nt); };
+    return;
+  }
   if (!live(box, tok, reviewToken)) return;
   const items = r.items || [];
   const dueWeak = (weak && weak.items) || [];
@@ -2658,10 +2672,16 @@ async function drawDue(box, tok) {
         <div class="row"><button class="btn rv-one" data-id="${it.id}">重做此题</button></div>
       </div>`).join("")}`;
   if ($("#rvAll")) $("#rvAll").onclick = () =>
-    runPaper(items.map(it => it.id), { title: `今日复习（${items.length}）` });
+    runPaper(items.map(it => it.id), {
+      title: `今日复习（${items.length}）`, exitHash: "#/review", onFinish: markReviewDone,
+    });
   $("#dashWrong").onclick = () => { location.hash = "#/wrong"; };
   $$(".rv-one").forEach(b => b.onclick = () =>
     runPaper([+b.dataset.id], { title: "复习重做" }));
+  if (location.hash.includes("/weak")) {
+    const wp = $("#weakPanel");
+    if (wp) wp.scrollIntoView({ block: "start" });
+  }
 
   async function openWeak(id) {
     const wbox = $("#weakBox");
@@ -3293,6 +3313,7 @@ function mRunQuiz(box, tok, cards, pool) {
 }
 
 async function renderCards() {
+  if (PENDING_CARDS_DUE) { PENDING_CARDS_DUE = false; cardTab = "today"; }
   const tok = ++cardToken;
   // 首次进入：自动同步内置卡库（全量重建，清理已删除的旧卡）
   try {
@@ -8476,13 +8497,15 @@ async function renderHome() {
   const {s} = await renderLearningSummary();
   const take = sel => view.querySelector(sel);
   const setup = take("#setupCard"), countdown=take(".countdown"), daily=take(".daily-door:not(#bkGuide)"), backup=take("#bkGuide");
+  const cta=take("#homeCta");
   const drafts=[...view.querySelectorAll(".draft-resume")];
   const rec=take("#recGo"), grid=take(".entry-grid"), goal=take(".goal-panel");
   const links=take(".home-links"), data=take("#dataCard");
   const frame=document.createElement("div"); frame.className="study-home";
-  /* 手机端首页只保留一块主线：主入口 → 常用四格 → 今日目标/概况 → 折叠数据 → 次级链接。
+  /* 手机端首页只保留一块主线：主操作 → 今日安排/热身 → 主入口 → 常用四格 → 今日目标/概况 → 折叠数据 → 次级链接。
      所有节点都从 renderLearningSummary 搬过来，绑定的事件与 id 不变。 */
-  frame.innerHTML=`<div class="study-section-head"><h2>今天先学什么</h2><a href="#/plan">学习计划 →</a></div>
+  frame.innerHTML=`<div data-slot="cta"></div>
+    <div class="study-section-head"><h2>今天先学什么</h2><a href="#/plan">学习计划 →</a></div>
     <div data-slot="countdown"></div><div data-slot="daily"></div><div data-slot="resume"></div>
     <div data-slot="rec"></div><div data-slot="grid"></div><div data-slot="goal"></div>
     <section class="card">
@@ -8492,6 +8515,7 @@ async function renderHome() {
     </section>
     <div data-slot="data"></div><div data-slot="links"></div><div data-slot="setup"></div><div data-slot="backup"></div>`;
   const put=(key,node)=>{if(node)frame.querySelector(`[data-slot="${key}"]`).append(node);};
+  put("cta",cta);
   put("countdown",countdown); if(daily && daily!==backup)put("daily",daily);
   drafts.forEach(d=>put("resume",d));
   put("rec",rec); put("grid",grid); put("goal",goal);
@@ -8506,21 +8530,103 @@ function renderMobileCenter(kind) {
   if(kind==="reports")view.insertAdjacentHTML("beforeend",`<a class="entry" href="#/summary"><span class="et"><b>学习总览与今日报告</b><small>称号、连对、累计统计与报告导出</small></span><span class="go">›</span></a>`);
   if(kind==="manage")view.insertAdjacentHTML("beforeend",`<div class="study-quick-grid"><a href="#/mydocs"><b>我的题库</b><small>导入的私有题目</small></a><a href="#/settings"><b>设置与数据</b><small>备份、同步与热更新</small></a><a href="#/all"><b>全部功能</b><small>完整目录</small></a></div>`);
 }
-function renderReviewCenter(){
-  view.innerHTML=StudyLayout.header("复习巩固","先复习到期内容，再巩固薄弱考点。")+`<section class="card study-resume"><div><span class="study-eyebrow">今日到期</span><h2>从今日复习开始</h2><p class="study-muted">查看到期题目、重复错误和未标错因。</p></div><a class="btn btn-primary" href="#/review">开始今日复习 →</a></section>`+StudyLayout.cards("review",true);
+async function renderReviewCenter(){
+  view.innerHTML=StudyLayout.header("复习巩固","先复习到期内容，再巩固薄弱考点。",true)+`<div id="rvCenterBody"><div class="card"><p class="muted">正在读取今日到期队列…</p></div></div>`;
+  const body=$("#rvCenterBody");
+  const draw=async()=>{
+    if(!body||!body.isConnected)return;
+    body.innerHTML=`<div class="card" aria-busy="true"><p class="muted">正在读取今日到期队列…</p></div>`;
+    let rv,cards,weak;
+    try{
+      [rv,cards,weak]=await Promise.all([
+        api("/api/reviews"),api("/api/due-cards"),api("/api/essay/weak?due_only=1&limit=1"),
+      ]);
+    }catch(e){
+      if(!body.isConnected)return;
+      body.innerHTML=`<div class="card"><h3>今日到期加载失败</h3><p class="muted">${esc((e&&e.message)||"请稍后重试")}</p><button class="btn btn-primary btn-block" id="rvCenterRetry">重试</button></div>`;
+      const rb=$("#rvCenterRetry");if(rb)rb.onclick=draw;
+      return;
+    }
+    if(!body.isConnected)return;
+    const dueWrong=(rv.items||[]).length;
+    const dueCards=(cards.items||[]).length;
+    const dueWeak=Number(((weak&&weak.summary)||{}).due||0);
+    const total=dueWrong+dueCards+dueWeak;
+    const done=reviewDoneToday();
+    const head=total>0?`共 ${total} 项待复习`:(done?"今日复习已完成":"今天没有到期任务");
+    const desc=total>0?`共 ${total} 项到期，按自己的节奏逐项清理。`:(done?"今天的到期内容已处理完，有新错题会自动进入复习计划。":"保持节奏，做新题错题都会自动进入复习计划。");
+    const q=(href,label,num,unit,hint)=>`<a class="due-queue${num>0?" has-due":""}" href="${href}">
+      <span class="due-queue-label">${esc(label)}</span><b class="due-queue-num">${num}</b><small>${esc(unit)} · ${esc(hint)}</small></a>`;
+    body.innerHTML=`<div class="study-section-head"><h2>今日到期</h2>${total>0?`<span class="study-muted">共 ${total} 项</span>`:""}</div>
+      ${total===0?`<section class="card study-resume" id="dueSummary"><div><h2>${esc(head)}</h2><p class="study-muted">${esc(desc)}</p></div></section>`:`<p class="study-muted" style="margin:-6px 0 10px">${esc(desc)}</p>`}
+      <div class="due-queues">
+        ${q("#/review","到期错题",dueWrong,"道","按记忆曲线到期")}
+        ${q("#/cards","到期词卡",dueCards,"张","翻面自评更新排期")}
+        ${q("#/review/weak","申论失分点",dueWeak,"条","补写并自评")}
+      </div>
+      <div class="study-section-head"><h2>复习工具</h2></div>
+      ${StudyLayout.cards("review",true,["review","cards"])}`;
+  };
+  await draw();
 }
 async function renderTrainingCenter(tab){
   if(!["xingce","essay","interview","share"].includes(tab))tab="xingce";
   if(tab!=="xingce"){
-    view.innerHTML=StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。")+StudyLayout.tabs(tab,true)+StudyLayout.cards(tab,true);return;
+    view.innerHTML=StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。",true)+StudyLayout.tabs(tab,true)+StudyLayout.cards(tab,true);return;
   }
   await renderPractice();
   const nodes=[...view.children];
   const frame=document.createElement("div");
-  frame.innerHTML=StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。")+StudyLayout.tabs(tab,true)+`<div data-slot="draft"></div><div data-slot="free"></div><details class="study-fold"><summary>真题套卷</summary><div data-slot="exam"></div></details><h2 class="sec">专项训练</h2>${StudyLayout.cards("xingce",true,["paper"])}<details class="study-fold"><summary>考点正确率热力墙</summary><div data-slot="heat"></div></details><details class="study-fold"><summary>判断考点与列式题型</summary><div data-slot="topics"></div></details>`;
+  frame.innerHTML=`${StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。",true)}${StudyLayout.tabs(tab,true)}
+    <div data-slot="draft"></div>
+    <section class="card practice-quick" id="quickPractice">
+      <h2>快速练习</h2>
+      <p class="study-muted">智能 · 全部模块 · 10 题 · 不限时</p>
+      <div class="practice-quick-btns">
+        <button class="btn btn-primary" id="quickGo" type="button">快速练习</button>
+        <button class="btn" id="examQuickGo" type="button">真题套卷</button>
+      </div>
+      <div id="quickMsg" class="practice-quick-msg" role="status" aria-live="polite"></div>
+    </section>
+    <h2 class="sec">专项训练</h2>${StudyLayout.cards("xingce",true,["paper"])}
+    <details class="study-fold" id="customPaperFold"><summary>自定义组卷</summary><div data-slot="free"></div></details>
+    <details class="study-fold" id="examFold"><summary>真题套卷选择与搜索</summary><div data-slot="exam"></div></details>
+    <details class="study-fold"><summary>考点正确率热力墙</summary><div data-slot="heat"></div></details>
+    <details class="study-fold"><summary>判断考点与列式题型</summary><div data-slot="topics"></div></details>`;
   for(const node of nodes){
     const slot=node.classList.contains("draft-resume")?"draft":node.querySelector("#pGo")?"free":node.querySelector("#examGo")?"exam":node.querySelector(".heat-row")?"heat":"topics";
     frame.querySelector(`[data-slot="${slot}"]`).append(node);
   }
   view.replaceChildren(frame);
+  let quickBusy=false;
+  const qbtn=$("#quickGo"),qmsg=$("#quickMsg");
+  if(qbtn)qbtn.onclick=async()=>{
+    if(quickBusy)return;
+    quickBusy=true;
+    const old=qbtn.textContent;
+    qbtn.disabled=true;qbtn.textContent="组卷中…";
+    if(qmsg)qmsg.textContent="";
+    try{
+      const r=await api("/api/paper/adaptive",{module:"",kaodian:"",n:10});
+      if(!r.ids.length){
+        if(qmsg)qmsg.textContent="题库暂无可用真题，请到自定义组卷调整模块或题量";
+        toast("题库暂无可用真题");
+        return;
+      }
+      runPaper(r.ids,{title:"快速练习 · 智能 10 题"});
+    }catch(e){
+      if(qmsg)qmsg.textContent="组卷失败，请重试";
+      toast("组卷失败："+e.message);
+    }finally{
+      quickBusy=false;
+      if(qbtn.isConnected){qbtn.disabled=false;qbtn.textContent=old;}
+    }
+  };
+  const ebtn=$("#examQuickGo");
+  if(ebtn)ebtn.onclick=()=>{
+    const fold=$("#examFold");
+    if(fold){fold.open=true;fold.scrollIntoView({block:"nearest"});}
+    const q=$("#examQuery");
+    if(q){try{q.focus({preventScroll:true});}catch(e){q.focus();}}
+  };
 }

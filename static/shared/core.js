@@ -18,6 +18,60 @@
  * 以及 pytest 里对应的双端一致性用例。
  */
 
+/** 本地日期键（YYYY-MM-DD）：首页主操作与复习完成标记共用。 */
+function localDayKey(d) {
+  const x = d || new Date();
+  return `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+}
+
+/** 复习完成标记：完成一组到期复习后写入，复习中心据此区分「已完成」与「暂无到期」。 */
+function markReviewDone() { try { Pref.set("review_done_day", localDayKey()); } catch (e) {} }
+function reviewDoneToday() {
+  try { return Pref.get("review_done_day", "") === localDayKey(); } catch (e) { return false; }
+}
+
+/** 首页主操作（纯函数）：按设计顺序取第一个命中的任务。
+    info = { drafts, stats }；drafts 来自 GET /api/paper-drafts，stats 来自 GET /api/stats。 */
+function homePrimaryAction(info) {
+  const drafts = (info && info.drafts) || [];
+  if (drafts.length) {
+    const d = drafts[0];
+    const total = Math.max(1, Number(d.total) || 0);
+    const answered = Math.max(0, Number(d.answered) || 0);
+    const cur = Number.isFinite(Number(d.cur)) ? Math.max(0, Number(d.cur)) : Math.min(answered, total - 1);
+    const pos = Math.max(1, Math.min(total, cur + 1));
+    const label = d.scope === "exam" ? `继续考场 · 第 ${pos}/${total} 题` : `继续练习 · 第 ${pos}/${total} 题`;
+    const desc = d.title ? `《${d.title}》已答 ${answered}/${total} · 还剩 ${d.left ?? Math.max(0, total - answered)} 题`
+      : `已答 ${answered}/${total} · 还剩 ${d.left ?? Math.max(0, total - answered)} 题`;
+    return { kind: "draft", scope: d.scope === "exam" ? "exam" : "normal", title: "继续上次练习", desc, label };
+  }
+  const s = (info && info.stats) || {};
+  if ((s.review_due || 0) > 0) {
+    return { kind: "review", title: "到期错题复习", desc: "按记忆曲线到期，先巩固再练新题", label: `开始复习 · ${s.review_due} 道到期题` };
+  }
+  if ((s.card_due || 0) > 0) {
+    return { kind: "cards", title: "到期词卡记忆", desc: "翻面自评即可更新下次复习时间", label: `开始记忆 · ${s.card_due} 张到期词卡` };
+  }
+  const docs = Object.values(s.doc_counts || {}).reduce((a, b) => a + (Number(b) || 0), 0);
+  if (docs > 0) {
+    return { kind: "recommend", title: "今日推荐练习", desc: "按掌握度智能组卷 15 题，弱项优先", label: "开始推荐练习 · 15 题" };
+  }
+  return { kind: "import", title: "题库为空", desc: "先导入自己的题源，或查看示例库", label: "导入题库" };
+}
+
+/** 首页主操作卡片（双端共用结构，类名由 layout.css 统一提供）。 */
+function homeCtaHtml(action, cardClass) {
+  return `<section class="${cardClass || "panel"} home-primary" id="homeCta" aria-labelledby="homeCtaTitle">
+    <div class="home-primary-copy">
+      <span class="study-eyebrow">下一步</span>
+      <h2 id="homeCtaTitle">${esc(action.title)}</h2>
+      <p class="study-muted">${esc(action.desc)}</p>
+    </div>
+    <button class="btn btn-primary home-primary-btn" id="homeCtaBtn" type="button">${esc(action.label)}</button>
+    <div id="homeCtaMsg" class="home-primary-msg" role="status" aria-live="polite"></div>
+  </section>`;
+}
+
 /* N5 夜间模式 · 网页端（app.js / m.js 逐字节一致）。
    偏好 Pref('theme') ∈ 'auto' | 'light' | 'dark'，结果落到 <html data-theme="light|dark">。
    'auto' 跟随系统 matchMedia('(prefers-color-scheme: dark)')，系统切换即时生效。

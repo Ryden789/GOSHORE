@@ -6,7 +6,7 @@
   --panel: #fbf8f1;          /* 卡片纸面 */
   --ink: #23201a;            /* 墨色 */
   --ink-2: #5a5348;          /* 淡墨 */
-  --ink-3: #968d7d;          /* 灰墨 */
+  --ink-3: #6f6656;          /* 灰墨（对纸色 ≥4.5:1） */
   --line: #ddd3c0;           /* 纸边线 */
   --line-soft: #e9e1d0;
 
@@ -52,7 +52,7 @@
    html[data-theme] 由 N5 共享块（app.js）与 index.html 里的防闪烁内联脚本设置。 */
 html[data-theme="dark"] {
   --paper: #201d18;  --paper-2: #2a2620;  --panel: #262218;
-  --ink: #e9e2d3;    --ink-2: #b9b0a0;    --ink-3: #857c6c;
+  --ink: #e9e2d3;    --ink-2: #b9b0a0;    --ink-3: #a29886;
   --line: rgba(233, 226, 211, .14);
   --line-soft: rgba(233, 226, 211, .09);
 

@@ -343,55 +343,29 @@ def check_browser():
         except Exception as e:
             record(False, "新手引导：蒙层可开可翻步，跳过即持久化", f"异常：{e}")
 
-        # ---- 开门守卫：未完成每日一题时访问 #/practice 被弹回 #/home，并弹出可读提示
+        # ---- WARMUP-OPT 每日一题可选：未完成时可直接进入练习/复习/资料页，不再弹回首页
         pg.evaluate("window.__animLog.length = 0")
         pg.evaluate("location.hash = '#/practice'")
         try:
-            pg.wait_for_function("location.hash === '#/home'", timeout=8000)
-            pg.wait_for_selector(".daily-door", timeout=10000)
+            pg.wait_for_selector("#pGo", timeout=15000)
         except Exception:
             pass
-        back = pg.evaluate("location.hash")
-        door = pg.locator(".daily-door").count() == 1
-        # UX-03：拦截时给出可读弹窗（含「开始今日一题」直达入口），而非一句短 toast
+        direct = pg.evaluate("location.hash")
+        no_door = pg.locator("#doorPrompt").count() == 0
+        practice_ok = pg.locator("#pGo").count() == 1
+        record(direct == "#/practice" and no_door and practice_ok,
+               "WARMUP-OPT 未完成每日一题也可直达 #/practice，无拦截弹窗",
+               f"hash={direct}，#pGo={practice_ok}，弹窗={not no_door}")
+
+        # 回到首页：每日热身卡仍可见，提供「抽今日一题」与「今天跳过」
+        pg.evaluate("location.hash = '#/home'")
         try:
-            pg.wait_for_selector("#doorPrompt", timeout=5000)
-            prompt_txt = pg.locator("#doorPrompt").inner_text()
-            prompt_ok = ("先完成今日开门一题" in prompt_txt
-                         and "开始今日一题" in prompt_txt)
+            pg.wait_for_selector(".study-home", timeout=15000)
         except Exception:
-            prompt_ok = False
-        record(back == "#/home" and door and prompt_ok,
-               "开门守卫：#/practice 弹回 #/home 并给出可读提示",
-               f"最终 hash={back}，开门卡={door}，提示={prompt_ok}")
-
-        # A11Y-02：弹窗焦点管理（打开即移入 / Tab 不逃到背景 / Esc 等价于「稍后再说」）
-        a11y2 = []
-        act0 = None
-        try:
-            in_modal = ("() => { const m = document.getElementById('doorPrompt');"
-                        " return !!(m && m.contains(document.activeElement)); }")
-            if not pg.evaluate(in_modal):
-                a11y2.append("打开后焦点未移入弹窗")
-            act0 = pg.evaluate("document.activeElement && document.activeElement.id")
-            if act0 != "doorGo":
-                a11y2.append(f"默认焦点应为 doorGo，实际 {act0!r}")
-            pg.keyboard.press("Tab")
-            pg.wait_for_timeout(150)
-            if not pg.evaluate(in_modal):
-                a11y2.append("Tab 后焦点逃到弹窗外的背景")
-            pg.keyboard.press("Escape")
-            pg.wait_for_timeout(300)
-            if pg.locator("#doorPrompt").count():
-                a11y2.append("Esc 未关闭弹窗")
-        except Exception as e:
-            a11y2.append(f"异常：{e}")
-        record(not a11y2, "A11Y-02 每日弹窗焦点管理：打开移入 / Tab 不逃逸 / Esc 等价关闭",
-               "；".join(a11y2) if a11y2 else f"默认焦点 {act0}，Esc 已关闭")
-
-        # 关掉提示，继续用首页卡片完成开门题（弹窗与首页卡片两条入口等价）
-        if pg.locator("#doorLater").count():
-            pg.locator("#doorLater").click()
+            pass
+        warm_ok = pg.locator("#dailyGo").count() == 1 and pg.locator("#dailySkip").count() == 1
+        record(warm_ok, "WARMUP-OPT 首页保留每日一题与跳过入口",
+               f"#dailyGo={pg.locator('#dailyGo').count()}，#dailySkip={pg.locator('#dailySkip').count()}")
 
         # ---- 完成每日一题（开门题）：抽题 → 判分 → 结算 1 题
         try:
@@ -1144,7 +1118,13 @@ def check_browser():
                 pass
             pg2.wait_for_timeout(120)
             pg2.locator(".option").first.click()
-            pg2.wait_for_timeout(400)
+            # 等判分落库并重绘（.option.disabled）后再切页，避免网络慢时点完立刻 route
+            # 把未写入的 answers[1] 落成空值（旧断言 400ms 固定等待的偶发假红）。
+            try:
+                pg2.wait_for_selector(".option.disabled", timeout=8000)
+            except Exception:
+                pass
+            pg2.wait_for_timeout(100)
             # 切页触发 hashchange → route() → DraftPaper.leave() 强制落盘。
             # 注意：runPaper 是**内嵌渲染**（把题面塞进 #view），并不改 hash，
             # 此刻 hash 仍是 #/settings；而给 location.hash 赋同一个值不会触发
@@ -1606,6 +1586,573 @@ def check_browser():
             pc.close()
         except Exception as e:
             record(False, CHIP_NAME, f"异常：{e}")
+
+        # ---- HOME-CTA：双端首页唯一主操作，按草稿/到期错题/仅到期词卡/推荐/空题库取第一项
+        HOME_CTA_NAME = "HOME-CTA 双端首页主操作：五态优先级、文案与首屏位置"
+        try:
+            problems = []
+            step = "HOME-CTA 准备"
+            code, base_stats = http_get("/api/stats")
+            if code != 200:
+                raise RuntimeError(f"/api/stats HTTP {code}")
+            cst, base_stime = http_get("/api/study-time")
+            cpl, base_plan = http_get("/api/study-plan")
+            if cst != 200 or cpl != 200:
+                raise RuntimeError(f"/api/study-time {cst} / /api/study-plan {cpl}")
+            states = [
+                ("draft",
+                 [{"scope": "normal", "title": "状态测试卷", "total": 15, "answered": 7,
+                   "left": 8, "cur": 7, "updated": 1}],
+                 {"review_due": 6, "card_due": 4, "doc_counts": {"真题": 10}},
+                 "继续练习 · 第 8/15 题"),
+                ("review", [], {"review_due": 6, "card_due": 4, "doc_counts": {"真题": 10}},
+                 "开始复习 · 6 道到期题"),
+                ("cards", [], {"review_due": 0, "card_due": 4, "doc_counts": {"真题": 10}},
+                 "开始记忆 · 4 张到期词卡"),
+                ("recommend", [], {"review_due": 0, "card_due": 0, "doc_counts": {"真题": 10}},
+                 "开始推荐练习 · 15 题"),
+                ("import", [], {"review_due": 0, "card_due": 0, "doc_counts": {}},
+                 "导入题库"),
+            ]
+
+            def mock_json(p, pattern, obj):
+                def handler(route):
+                    route.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps(obj, ensure_ascii=False))
+                p.route(pattern, handler)
+
+            for label, viewport, url in (
+                ("移动", {"width": 390, "height": 844}, BASE + "/m/#/home"),
+                ("桌面", {"width": 1440, "height": 900}, BASE + "/index.html#/home"),
+            ):
+                for kind, drafts, over, want in states:
+                    step = f"HOME-CTA {label} {kind}"
+                    pcx = browser.new_page(viewport=viewport)
+                    pcx.add_init_script(INIT_JS)
+                    stats = dict(base_stats)
+                    stats.update(over)
+                    mock_json(pcx, "**/api/stats", stats)
+                    mock_json(pcx, "**/api/paper-drafts", {"items": drafts})
+                    mock_json(pcx, "**/api/study-plan", base_plan)
+                    mock_json(pcx, "**/api/study-time", base_stime)
+                    mock_json(pcx, "**/api/settings", {})
+                    try:
+                        pcx.goto(url, wait_until="domcontentloaded", timeout=30000)
+                        pcx.wait_for_selector("#homeCtaBtn", timeout=30000)
+                        got = " ".join(pcx.locator("#homeCtaBtn").inner_text().split())
+                        if got != want:
+                            problems.append(f"{label}/{kind} 主按钮应为 {want!r}，实际 {got!r}")
+                        if pcx.locator("#homeCta").count() != 1:
+                            problems.append(f"{label}/{kind} 缺少唯一主操作卡片")
+                        pos = pcx.evaluate("""() => {
+                          const c = document.getElementById('homeCta');
+                          const t = document.querySelector('.goal-panel, .study-home-stats, .study-home-columns');
+                          const b = document.getElementById('homeCtaBtn');
+                          if (!c || !t || !b) return null;
+                          const cr = c.getBoundingClientRect(), tr = t.getBoundingClientRect();
+                          const br = b.getBoundingClientRect();
+                          return {cta: Math.round(cr.top), rest: Math.round(tr.top),
+                                  btnTop: Math.round(br.top), btnBottom: Math.round(br.bottom),
+                                  vh: innerHeight, w: Math.round(br.width)};
+                        }""")
+                        if not pos:
+                            problems.append(f"{label}/{kind} 缺少主操作/今日进度节点")
+                        else:
+                            if pos["cta"] >= pos["rest"]:
+                                problems.append(f"{label}/{kind} 主操作未在今日进度/工具之前：{pos}")
+                            if not (pos["btnTop"] >= 0 and pos["btnBottom"] <= pos["vh"] and pos["w"] > 20):
+                                problems.append(f"{label}/{kind} 主按钮不在首屏可见区：{pos}")
+                    finally:
+                        pcx.close()
+
+            # 主操作点击：到期错题一键进入队列；到期词卡进入词卡今日到期；空库进入导入；推荐组卷请求 15 题
+            step = "HOME-CTA 点击行为（移动）"
+            code, paper = http_post("/api/paper/sequential", {"module": "", "kaodian": "", "n": 3})
+            ids = paper.get("ids") or []
+            if code != 200 or len(ids) < 3:
+                raise RuntimeError(f"取不到 3 道真题：HTTP {code} ids={ids}")
+            pc2 = browser.new_page(viewport={"width": 390, "height": 844})
+            pc2.add_init_script(INIT_JS)
+            s_rev = dict(base_stats)
+            s_rev.update({"review_due": 3, "card_due": 0, "doc_counts": {"真题": 10}})
+            mock_json(pc2, "**/api/stats", s_rev)
+            mock_json(pc2, "**/api/paper-drafts", {"items": []})
+            mock_json(pc2, "**/api/study-plan", base_plan)
+            mock_json(pc2, "**/api/settings", {})
+            mock_json(pc2, "**/api/reviews", {"items": [
+                {"id": i, "title": f"到期题{i}", "kaodian": "判断推理", "module": "判断推理",
+                 "stage": 1} for i in ids]})
+            try:
+                pc2.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+                pc2.wait_for_selector("#homeCtaBtn", timeout=30000)
+                if "开始复习 · 3 道到期题" not in pc2.locator("#homeCtaBtn").inner_text():
+                    problems.append("到期错题主按钮文案不符，无法验证点击")
+                pc2.locator("#homeCtaBtn").click()
+                pc2.wait_for_selector(".opt", timeout=20000)
+                title = pc2.locator("#mTitle").inner_text()
+                if "今日复习（3）" not in title:
+                    problems.append(f"到期错题主操作未进入复习队列：标题 {title!r}")
+            finally:
+                pc2.close()
+
+            pc3 = browser.new_page(viewport={"width": 390, "height": 844})
+            pc3.add_init_script(INIT_JS)
+            s_cards = dict(base_stats)
+            s_cards.update({"review_due": 0, "card_due": 4, "doc_counts": {"真题": 10}})
+            mock_json(pc3, "**/api/stats", s_cards)
+            mock_json(pc3, "**/api/paper-drafts", {"items": []})
+            mock_json(pc3, "**/api/study-plan", base_plan)
+            mock_json(pc3, "**/api/settings", {})
+            try:
+                pc3.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+                pc3.wait_for_selector("#homeCtaBtn", timeout=30000)
+                pc3.locator("#homeCtaBtn").click()
+                pc3.wait_for_function("location.hash === '#/cards'", timeout=8000)
+                pc3.wait_for_selector("#cardBody", timeout=20000)
+                if pc3.locator("#homeCtaBtn").count():
+                    problems.append("到期词卡主操作跳转后仍残留首页按钮")
+            finally:
+                pc3.close()
+
+            pc4 = browser.new_page(viewport={"width": 390, "height": 844})
+            pc4.add_init_script(INIT_JS)
+            s_empty = dict(base_stats)
+            s_empty.update({"review_due": 0, "card_due": 0, "doc_counts": {}})
+            mock_json(pc4, "**/api/stats", s_empty)
+            mock_json(pc4, "**/api/paper-drafts", {"items": []})
+            mock_json(pc4, "**/api/study-plan", base_plan)
+            mock_json(pc4, "**/api/settings", {})
+            try:
+                pc4.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+                pc4.wait_for_selector("#homeCtaBtn", timeout=30000)
+                if pc4.locator("#homeCtaBtn").inner_text().strip() != "导入题库":
+                    problems.append("空题库主按钮文案不是「导入题库」")
+                pc4.locator("#homeCtaBtn").click()
+                pc4.wait_for_function("location.hash === '#/import'", timeout=8000)
+            finally:
+                pc4.close()
+
+            pc5 = browser.new_page(viewport={"width": 390, "height": 844})
+            pc5.add_init_script(INIT_JS)
+            s_rec = dict(base_stats)
+            s_rec.update({"review_due": 0, "card_due": 0, "doc_counts": {"真题": 10}})
+            mock_json(pc5, "**/api/stats", s_rec)
+            mock_json(pc5, "**/api/paper-drafts", {"items": []})
+            mock_json(pc5, "**/api/study-plan", base_plan)
+            mock_json(pc5, "**/api/settings", {})
+            mock_json(pc5, "**/api/paper/adaptive", {"ids": ids, "requested": 15})
+            try:
+                pc5.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+                pc5.wait_for_selector("#homeCtaBtn", timeout=30000)
+                with pc5.expect_request(
+                        lambda r: "/api/paper/adaptive" in r.url and r.method == "POST") as reqi:
+                    pc5.locator("#homeCtaBtn").click()
+                payload = json.loads(reqi.value.post_data or "{}")
+                if payload.get("n") != 15:
+                    problems.append(f"推荐练习请求题量应为 15，实际 {payload}")
+                pc5.wait_for_selector(".opt", timeout=20000)
+            finally:
+                pc5.close()
+
+            # 每日热身「今天跳过」：卡片消失并写当天偏好
+            step = "WARMUP-SKIP"
+            pw = browser.new_page(viewport={"width": 390, "height": 844})
+            pw.add_init_script(INIT_JS)
+            s_zero = dict(base_stats)
+            s_zero.update({"today_answers": 0, "today_graded": 0,
+                           "review_due": 0, "card_due": 0, "doc_counts": {"真题": 10}})
+            mock_json(pw, "**/api/stats", s_zero)
+            mock_json(pw, "**/api/paper-drafts", {"items": []})
+            mock_json(pw, "**/api/study-plan", base_plan)
+            mock_json(pw, "**/api/settings", {})
+            try:
+                pw.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+                pw.wait_for_selector("#dailySkip", timeout=30000)
+                pw.locator("#dailySkip").click()
+                pw.wait_for_timeout(300)
+                gone = pw.locator("#dailyCard").count() == 0
+                today = time.strftime("%Y-%m-%d")
+                mark = pw.evaluate("Pref.get('dskip', '')")
+                if not gone or mark != today:
+                    problems.append(f"跳过每日一题未生效：卡片消失={gone}，dskip={mark!r}")
+            finally:
+                pw.close()
+
+            record(not problems, HOME_CTA_NAME,
+                   "；".join(problems[:4]) if problems else
+                   "移动 390×844 / 桌面 1440×900 五态文案与顺序一致；点击进入对应任务；跳过热身生效")
+        except Exception as e:
+            record(False, HOME_CTA_NAME, f"异常（{step}）：{e}")
+
+        # ---- PRACTICE-CENTER：手机练习中心首屏快速练习/真题套卷、自定义组卷与无结果提示
+        PRACTICE_NAME = "PRACTICE-CENTER 手机练习中心：首屏快速练习/真题套卷 + 自定义组卷"
+        try:
+            problems = []
+            step = "PRACTICE-CENTER 打开"
+            pp = browser.new_page(viewport={"width": 390, "height": 844})
+            pp.add_init_script(INIT_JS)
+            pp.goto(BASE + "/m/#/training", wait_until="domcontentloaded", timeout=30000)
+            pp.wait_for_selector("#quickGo", timeout=30000)
+            pp.wait_for_timeout(400)
+            layout = pp.evaluate("""() => {
+              const box = id => { const e = document.getElementById(id); return e ? e.getBoundingClientRect() : null; };
+              const q = box('quickGo'), e = box('examQuickGo');
+              const h1 = document.querySelector('.page-title');
+              const hr = h1 ? h1.getBoundingClientRect() : null;
+              const head = document.querySelector('.study-page-head');
+              const btn = document.getElementById('quickGo');
+              return {
+                vh: innerHeight, q: q && {t: Math.round(q.top), b: Math.round(q.bottom), w: Math.round(q.width)},
+                e: e && {t: Math.round(e.top), b: Math.round(e.bottom), w: Math.round(e.width)},
+                title: document.getElementById('mTitle').textContent,
+                h1: h1 ? {w: Math.round(hr.width), h: Math.round(hr.height),
+                          pos: head ? getComputedStyle(head).position : 'none'} : null,
+                quickTxt: (document.getElementById('quickPractice') || {}).innerText || '',
+                primary: btn ? getComputedStyle(btn).backgroundColor : '',
+                overflow: Math.round(document.documentElement.scrollWidth - innerWidth),
+              };
+            }""")
+            if not layout["q"] or not layout["e"]:
+                problems.append(f"缺少快速练习/真题套卷入口：{layout}")
+            else:
+                if layout["q"]["b"] > layout["vh"] or layout["e"]["b"] > layout["vh"]:
+                    problems.append(f"390px 首屏看不到两个入口：{layout}")
+                if layout["q"]["w"] < 30 or layout["e"]["w"] < 30:
+                    problems.append(f"入口按钮宽度异常：{layout}")
+            if "智能 · 全部模块 · 10 题 · 不限时" not in layout["quickTxt"]:
+                problems.append("快速练习未显示默认参数说明")
+            if layout["title"] != "练习中心":
+                problems.append(f"顶栏页名应为练习中心，实际 {layout['title']!r}")
+            if not layout["h1"] or layout["h1"]["pos"] != "absolute" or layout["h1"]["w"] > 2:
+                problems.append(f"正文 h1 应仅对读屏保留（sr-only），实际 {layout['h1']}")
+            if layout["overflow"] > 1:
+                problems.append(f"练习中心出现横向滚动：{layout['overflow']}px")
+
+            # 快速练习：复用 /api/paper/adaptive，默认 {module:'', n:10}，生成后直接进题
+            step = "PRACTICE-CENTER 快速练习"
+            with pp.expect_request(
+                    lambda r: "/api/paper/adaptive" in r.url and r.method == "POST") as reqi:
+                pp.locator("#quickGo").click()
+            payload = json.loads(reqi.value.post_data or "{}")
+            if payload.get("module") != "" or payload.get("n") != 10 or payload.get("kaodian", "") != "":
+                problems.append(f"快速练习请求参数不是默认值：{payload}")
+            pp.wait_for_selector(".opt", timeout=20000)
+            if "快速练习" not in pp.locator("#mTitle").inner_text():
+                problems.append(f"快速练习未直接进入做题：{pp.locator('#mTitle').inner_text()!r}")
+
+            # 自定义组卷：控件收进折叠、考点/模块/题量可提交
+            step = "PRACTICE-CENTER 自定义组卷"
+            pp.evaluate("route()")
+            pp.wait_for_selector("#quickGo", timeout=20000)
+            pp.locator("#customPaperFold summary").click()
+            pp.wait_for_timeout(300)
+            if pp.locator("#pGo").count() != 1:
+                problems.append("自定义组卷缺少开始组卷按钮")
+            for sel in ("#pModes .chip", "#pMods .chip", "#pKaodian", "[data-n]", "#pMins .chip"):
+                if pp.locator(sel).count() < 1:
+                    problems.append(f"自定义组卷缺少控件 {sel}")
+            pp.locator('#pMods .chip[data-m="资料分析"]').click()
+            pp.locator('[data-n="5"]').click()
+            pp.fill("#pKaodian", "增长量")
+            with pp.expect_request(
+                    lambda r: "/api/paper/adaptive" in r.url and r.method == "POST") as reqi2:
+                pp.locator("#pGo").click()
+            p2 = json.loads(reqi2.value.post_data or "{}")
+            if p2.get("module") != "资料分析" or p2.get("n") != 5 or p2.get("kaodian") != "增长量":
+                problems.append(f"自定义组卷参数未按选择提交：{p2}")
+            pp.wait_for_timeout(1200)
+
+            # 无结果：保留已选条件并给出调整提示
+            step = "PRACTICE-CENTER 无结果"
+            pp.evaluate("route()")
+            pp.wait_for_selector("#quickGo", timeout=20000)
+            pp.locator("#customPaperFold summary").click()
+            pp.wait_for_timeout(250)
+            pp.locator('#pMods .chip[data-m="资料分析"]').click()
+            pp.route("**/api/paper/adaptive", lambda r: r.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"ids": [], "requested": 10, "strict_pool": 0})))
+            try:
+                pp.locator("#pGo").click()
+                pp.wait_for_timeout(700)
+                msg = pp.locator("#pMsg").inner_text()
+                still_on = pp.eval_on_selector(
+                    '#pMods .chip[data-m="资料分析"]', "e => e.classList.contains('on')")
+                btn_ok = not pp.locator("#pGo").is_disabled()
+                if "调整" not in msg or "模块" not in msg or "题量" not in msg:
+                    problems.append(f"无结果提示未要求调整模块/题量：{msg!r}")
+                if not still_on:
+                    problems.append("无结果后已选模块条件丢失")
+                if not btn_ok:
+                    problems.append("无结果后组卷按钮未恢复可点")
+            finally:
+                pp.unroute("**/api/paper/adaptive")
+
+            # 真题套卷入口：展开既有套卷选择并聚焦搜索框
+            step = "PRACTICE-CENTER 真题套卷"
+            pp.evaluate("route()")
+            pp.wait_for_selector("#examQuickGo", timeout=20000)
+            pp.locator("#examQuickGo").click()
+            pp.wait_for_timeout(300)
+            exam_state = pp.evaluate("""() => {
+              const f = document.getElementById('examFold');
+              const q = document.getElementById('examQuery');
+              return {open: !!(f && f.open), focus: document.activeElement && document.activeElement.id,
+                      hasSearch: !!q, hasSel: !!document.getElementById('examSel')};
+            }""")
+            if not exam_state["open"] or not exam_state["hasSearch"] or not exam_state["hasSel"]:
+                problems.append(f"真题套卷入口未展开套卷选择/搜索：{exam_state}")
+            if exam_state["focus"] != "examQuery":
+                problems.append(f"真题套卷入口未聚焦搜索框：{exam_state}")
+            pp.close()
+
+            # 320px + 特大字号：允许纵向展开，按钮可触达且无横向滚动
+            step = "PRACTICE-CENTER 320px/特大字号"
+            p320 = browser.new_page(viewport={"width": 320, "height": 720})
+            p320.add_init_script(INIT_JS)
+            p320.goto(BASE + "/m/#/training", wait_until="domcontentloaded", timeout=30000)
+            p320.wait_for_selector("#quickGo", timeout=30000)
+            for fs in ("md", "xl"):
+                p320.evaluate("(v) => FontSize.set(v)", fs)
+                p320.wait_for_timeout(300)
+                m = p320.evaluate("""() => {
+                  const q = document.getElementById('quickGo').getBoundingClientRect();
+                  const e = document.getElementById('examQuickGo').getBoundingClientRect();
+                  return {sw: Math.round(document.documentElement.scrollWidth),
+                          iw: innerWidth,
+                          q: {l: Math.round(q.left), r: Math.round(q.right), w: Math.round(q.width), h: Math.round(q.height)},
+                          e: {l: Math.round(e.left), r: Math.round(e.right), w: Math.round(e.width), h: Math.round(e.height)}};
+                }""")
+                if m["sw"] > m["iw"] + 1:
+                    problems.append(f"320px/{fs} 出现横向滚动：{m}")
+                for k in ("q", "e"):
+                    b = m[k]
+                    if b["l"] < -0.5 or b["r"] > 320.5 or b["w"] < 20 or b["h"] < 20:
+                        problems.append(f"320px/{fs} {k} 按钮不可触达：{m}")
+            p320.close()
+            record(not problems, PRACTICE_NAME,
+                   "；".join(problems[:4]) if problems else
+                   "390×844 首屏双入口可见；快速练习默认参数一致；自定义/无结果/真题套卷/320px 特大字号通过")
+        except Exception as e:
+            record(False, PRACTICE_NAME, f"异常（{step}）：{e}")
+
+        # ---- REVIEW-CENTER：双端复习巩固今日到期队列、去重、空态与失败重试
+        REVIEW_NAME = "REVIEW-CENTER 双端复习巩固：今日到期三类队列、去重、空态与失败重试"
+        try:
+            problems = []
+            step = "REVIEW-CENTER 准备"
+            today = time.strftime("%Y-%m-%d")
+            rv_items = [{"id": 1, "title": "到期题A", "kaodian": "判断推理", "module": "判断推理", "stage": 1},
+                        {"id": 2, "title": "到期题B", "kaodian": "资料分析", "module": "资料分析", "stage": 2}]
+            cd_items = [{"id": 100 + i, "stem": f"词卡{i}"} for i in range(4)]
+            weak_obj = {"items": [{"id": 1, "point_name": "归纳不全", "reason": "缺要点", "miss_count": 1, "stage": 1}],
+                        "summary": {"total": 3, "due": 1, "repeated": 0}}
+
+            def mock_review(p, rv, cd, weak, fail_reviews=False):
+                if fail_reviews:
+                    p.route("**/api/reviews", lambda r: r.fulfill(
+                        status=500, content_type="application/json",
+                        body=json.dumps({"detail": "mock 失败"})))
+                else:
+                    mock_json(p, "**/api/reviews", rv)
+                mock_json(p, "**/api/due-cards", cd)
+                def weak_handler(route):
+                    route.fulfill(status=200, content_type="application/json",
+                                  body=json.dumps(weak, ensure_ascii=False))
+                p.route(re.compile(r".*/api/essay/weak.*"), weak_handler)
+
+            for label, viewport, url in (
+                ("移动", {"width": 390, "height": 844}, BASE + "/m/#/review-center"),
+                ("桌面", {"width": 1440, "height": 900}, BASE + "/index.html#/review-center"),
+            ):
+                # 有到期任务：数量与入口正确，目录去重
+                step = f"REVIEW-CENTER {label} 有到期"
+                pr = browser.new_page(viewport=viewport)
+                pr.add_init_script(INIT_JS)
+                mock_review(pr, {"items": rv_items}, {"items": cd_items}, weak_obj)
+                try:
+                    pr.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    pr.wait_for_selector(".due-queues", timeout=30000)
+                    info = pr.evaluate("""() => ({
+                      nums: [...document.querySelectorAll('.due-queue-num')].map(e => e.textContent.trim()),
+                      labels: [...document.querySelectorAll('.due-queue-label')].map(e => e.textContent.trim()),
+                      hrefs: [...document.querySelectorAll('.due-queue')].map(e => e.getAttribute('href')),
+                      cards: [...document.querySelectorAll('.study-feature h3, .study-feature b')].map(e => e.textContent.trim()),
+                      title: document.getElementById('mTitle') ? document.getElementById('mTitle').textContent : '',
+                      h1: (() => { const h = document.querySelector('.page-title');
+                        const head = document.querySelector('.study-page-head');
+                        if (!h) return null; const r = h.getBoundingClientRect();
+                        return {w: Math.round(r.width), pos: head ? getComputedStyle(head).position : 'none'}; })(),
+                      text: document.getElementById('view').innerText,
+                    })""")
+                    if info["nums"] != ["2", "4", "1"]:
+                        problems.append(f"{label} 到期数量应为 [2,4,1]，实际 {info['nums']}")
+                    if info["hrefs"] != ["#/review", "#/cards", "#/review/weak"]:
+                        problems.append(f"{label} 队列入口不对：{info['hrefs']}")
+                    if not all(x in info["text"] for x in ("错题本", "掌握度", "收藏", "笔记")):
+                        problems.append(f"{label} 下方缺少错题本/掌握度/收藏/笔记")
+                    if "今日复习" in info["cards"] or "辨析卡" in info["cards"]:
+                        problems.append(f"{label} 复习目录仍存在重复入口：{info['cards']}")
+                    if label == "移动":
+                        if info["title"] != "复习巩固":
+                            problems.append(f"移动复习中心顶栏页名应为复习巩固，实际 {info['title']!r}")
+                        if not info["h1"] or info["h1"]["pos"] != "absolute" or info["h1"]["w"] > 2:
+                            problems.append(f"移动复习中心正文 h1 应仅读屏保留：{info['h1']}")
+                finally:
+                    pr.close()
+
+                # 全部完成 / 暂无到期
+                for mode, marker, want in (("done", today, "今日复习已完成"),
+                                           ("none", "", "今天没有到期任务")):
+                    step = f"REVIEW-CENTER {label} {mode}"
+                    pe = browser.new_page(viewport=viewport)
+                    pe.add_init_script(INIT_JS)
+                    if marker:
+                        pe.add_init_script(
+                            "try{localStorage.setItem('g:review_done_day', JSON.stringify("
+                            + json.dumps(marker) + "));}catch(e){}")
+                    mock_review(pe, {"items": []}, {"items": []},
+                                {"items": [], "summary": {"total": 0, "due": 0, "repeated": 0}})
+                    try:
+                        pe.goto(url, wait_until="domcontentloaded", timeout=30000)
+                        pe.wait_for_selector(".due-queues", timeout=30000)
+                        txt = pe.locator("#view").inner_text()
+                        if want not in txt:
+                            problems.append(f"{label}/{mode} 未显示「{want}」")
+                    finally:
+                        pe.close()
+
+                # 加载失败 → 保留重试入口
+                step = f"REVIEW-CENTER {label} 失败重试"
+                pf = browser.new_page(viewport=viewport)
+                pf.add_init_script(INIT_JS)
+                mock_review(pf, {"items": rv_items}, {"items": cd_items}, weak_obj, fail_reviews=True)
+                try:
+                    pf.goto(url, wait_until="domcontentloaded", timeout=30000)
+                    retry = "#rvCenterRetry"
+                    pf.wait_for_selector(retry, timeout=30000)
+                    pf.unroute("**/api/reviews")
+                    mock_json(pf, "**/api/reviews", {"items": rv_items})
+                    pf.locator(retry).click()
+                    pf.wait_for_selector(".due-queues", timeout=30000)
+                    nums = pf.eval_on_selector_all(
+                        ".due-queue-num", "els => els.map(e => e.textContent.trim())")
+                    if nums != ["2", "4", "1"]:
+                        problems.append(f"{label} 重试后数量仍不对：{nums}")
+                finally:
+                    pf.close()
+
+            # 真实接口一致性 + 返回后刷新请求
+            step = "REVIEW-CENTER 真实数量与刷新"
+            c1, real_rv = http_get("/api/reviews")
+            c2, real_cd = http_get("/api/due-cards")
+            c3, real_wk = http_get("/api/essay/weak?due_only=1&limit=1")
+            if not (c1 == c2 == c3 == 200):
+                raise RuntimeError(f"真实到期接口异常：{c1}/{c2}/{c3}")
+            real_nums = [str(len(real_rv.get("items") or [])),
+                         str(len(real_cd.get("items") or [])),
+                         str((real_wk.get("summary") or {}).get("due", 0))]
+            reqs = {"n": 0}
+            prr = browser.new_page(viewport={"width": 390, "height": 844})
+            prr.add_init_script(INIT_JS)
+            def _count_route(route):
+                reqs["n"] += 1
+                route.continue_()
+            prr.route("**/api/reviews", _count_route)
+            try:
+                prr.goto(BASE + "/m/#/review-center", wait_until="domcontentloaded", timeout=30000)
+                prr.wait_for_selector(".due-queues", timeout=30000)
+                got_nums = prr.eval_on_selector_all(
+                    ".due-queue-num", "els => els.map(e => e.textContent.trim())")
+                if got_nums != real_nums:
+                    problems.append(f"展示数量与真实队列不一致：页面 {got_nums} vs 接口 {real_nums}")
+                before = reqs["n"]
+                prr.evaluate("location.hash = '#/home'")
+                prr.wait_for_timeout(300)
+                prr.evaluate("location.hash = '#/review-center'")
+                prr.wait_for_selector(".due-queues", timeout=30000)
+                if reqs["n"] <= before:
+                    problems.append("返回复习页未重新请求队列数量")
+            finally:
+                prr.close()
+            record(not problems, REVIEW_NAME,
+                   "；".join(problems[:4]) if problems else
+                   f"双端三类数量/入口/去重/空态/重试通过；真实数量 {real_nums} 一致，返回后刷新")
+        except Exception as e:
+            record(False, REVIEW_NAME, f"异常（{step}）：{e}")
+
+        # ---- HINT-FOCUS：速记条仅首次进入答题场景出现，可键盘关闭并恢复焦点；游客条避让
+        HINT_NAME = "HINT-FOCUS 速记条入答题场景 + 关闭焦点恢复 + 游客条避让"
+        try:
+            problems = []
+            step = "HINT-FOCUS 准备"
+            code, paper = http_post("/api/paper/sequential", {"module": "", "kaodian": "", "n": 1})
+            ids = paper.get("ids") or []
+            if code != 200 or not ids:
+                raise RuntimeError(f"取不到 1 道真题：HTTP {code}")
+            ph = browser.new_page(viewport={"width": 390, "height": 844})
+            ph.add_init_script(INIT_JS)
+            ph.route("**/api/auth/me", lambda r: r.fulfill(
+                status=200, content_type="application/json",
+                body=json.dumps({"isGuest": True, "uid": 0, "username": ""})))
+            try:
+                ph.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+                ph.wait_for_selector(".study-home", timeout=30000)
+                home_hint = ph.locator(".hint-bar").count()
+                if home_hint != 0:
+                    problems.append("首页不应出现操作速记条（应首次进入答题场景才显示）")
+                gb = ph.evaluate("""() => {
+                  const g = document.getElementById('guestBar');
+                  const a = g && g.querySelector('a[href="#/login"]');
+                  return {hidden: !g || g.hidden, text: g ? g.innerText : '', link: !!a};
+                }""")
+                if gb["hidden"] or not gb["link"] or "游客" not in gb["text"]:
+                    problems.append(f"游客提示条缺少身份/登录入口：{gb}")
+
+                ph.evaluate("(ids) => runPaper(ids, {title: '速记测试'})", ids)
+                ph.wait_for_selector(".opt", timeout=20000)
+                ph.wait_for_selector(".hint-bar", timeout=5000)
+                ph.wait_for_timeout(400)   # 等 pageIn 动画结束（transform 会暂时改变 fixed 参照）
+                hb = ph.evaluate("""() => {
+                  const c = document.getElementById('hintClose');
+                  const g = document.getElementById('guestBar');
+                  const q = document.getElementById('qBottomBar');
+                  const h = document.querySelector('.hint-bar');
+                  const rect = e => e ? e.getBoundingClientRect() : null;
+                  const gr = rect(g), qr = rect(q), hr = rect(h);
+                  return {tag: c ? c.tagName : '', aria: c ? c.getAttribute('aria-label') : '',
+                          gb: gr && Math.round(gr.bottom), qt: qr && Math.round(qr.top),
+                          ht: hr && Math.round(hr.top),
+                          focusable: c ? c.tabIndex : -1};
+                }""")
+                if hb["tag"] != "BUTTON" or not hb["aria"] or hb["focusable"] < 0:
+                    problems.append(f"速记条关闭按钮应为可聚焦 button 并带 aria-label：{hb}")
+                if hb["qt"] is not None and hb["gb"] is not None and hb["gb"] > hb["qt"] + 0.5:
+                    problems.append(f"游客提示条与答题操作条重叠：{hb}")
+                if hb["ht"] is not None and hb["gb"] is not None and hb["gb"] > hb["ht"] + 0.5:
+                    problems.append(f"游客提示条与速记条重叠：{hb}")
+                ph.locator("#hintClose").focus()
+                ph.keyboard.press("Enter")
+                ph.wait_for_timeout(300)
+                after = ph.evaluate("""() => ({
+                  bars: document.querySelectorAll('.hint-bar').length,
+                  on: document.body.classList.contains('hint-on'),
+                  seen: Pref.get('hintseen', ''),
+                  active: document.activeElement && document.activeElement.id,
+                })""")
+                if after["bars"] != 0 or after["on"]:
+                    problems.append(f"键盘关闭速记条失败：{after}")
+                if after["seen"] != today:
+                    problems.append(f"关闭速记条未记录当天 hintseen：{after}")
+                if after["active"] != "view":
+                    problems.append(f"关闭速记条后焦点应回到主内容 #view，实际 {after['active']!r}")
+            finally:
+                ph.close()
+            record(not problems, HINT_NAME,
+                   "；".join(problems[:4]) if problems else
+                   "首页不显示速记条；答题场景出现；原生按钮 Enter 可关且焦点回 #view；游客条避让")
+        except Exception as e:
+            record(False, HINT_NAME, f"异常（{step}）：{e}")
 
         # ---- ENC-001：入口 HTML 带 UTF-8 BOM 时，Chromium 会把 BOM 当文本节点，
         #      doctype 失效并退回 BackCompat（CSS 选择器/盒模型随之异常）。

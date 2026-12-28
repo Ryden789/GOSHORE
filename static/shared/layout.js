@@ -239,7 +239,7 @@
       return `<a class="study-feature" href="${href}"${mobile && it.route === "cube" ? ' target="_blank" rel="noopener"' : ""}><span class="study-feature-icon" aria-hidden="true">${icon || esc(it.title.slice(0,1))}</span><b>${esc(it.title)}</b><small>${esc(it.desc)}${mobile && it.route === "cube" ? " · 打开桌面页" : ""}</small></a>`;
     }).join("")}</div>`;
   }
-  function header(title, desc) { return `<header class="page-head study-page-head"><h1 class="page-title">${esc(title)}</h1><p class="page-desc">${esc(desc)}</p></header>`; }
+  function header(title, desc, srOnly = false) { return `<header class="page-head study-page-head${srOnly ? " sr-only" : ""}"><h1 class="page-title">${esc(title)}</h1><p class="page-desc">${esc(desc)}</p></header>`; }
   function tabs(active, mobile = false) {
     const root = mobile ? "training" : "practice";
     return `<nav class="study-tabs" aria-label="训练科目">${[["xingce","行测 / 职测"],["essay","申论 / 综应"],["interview","面试模拟"],["share","分享 PK"]].map(([key,title]) => `<a href="#/${root}/${key}"${key===active ? ' class="active" aria-current="page"' : ""}>${title}</a>`).join("")}</nav>`;

@@ -6252,9 +6252,15 @@ def list_unfinished_drafts() -> list[dict]:
         prog = draft_progress(ids, state)
         if prog["total"] <= 0:
             continue
+        try:
+            cur = int(state.get("cur") or 0)
+        except (AttributeError, TypeError, ValueError):
+            cur = 0
+        cur = max(0, min(prog["total"] - 1, cur))
         out.append({"scope": r["scope"], "title": r["title"] or "",
                     "left": prog["left"], "total": prog["total"],
-                    "answered": prog["answered"], "updated": r["updated_at"] or 0})
+                    "answered": prog["answered"], "cur": cur,
+                    "updated": r["updated_at"] or 0})
     return out
 
 

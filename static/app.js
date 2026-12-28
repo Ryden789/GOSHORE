@@ -462,7 +462,7 @@ function route() {
       view.innerHTML = `<div class="panel" style="margin-top:24px">
         <h3>页面加载出错</h3>
         <p style="color:var(--ink-2);font-size:calc(14px * var(--fs))">${esc(String((err && err.message) || err))}</p>
-        <button class="btn btn-primary" onclick="location.reload()">刷新重试</button>
+        <button class="btn btn-primary" onclick="route()">重试</button>
       </div>`;
     });
   };
@@ -514,6 +514,7 @@ window.addEventListener("hashchange", route);
 /* N1 断点续做：桌面端做题是「在 #/paper 页内嵌 paperBody」渲染，
    所以「继续」要先跳到组卷页，再由 renderPaper 消费 PENDING_RESUME 载入草稿。 */
 let PENDING_RESUME = "";
+let PENDING_CARDS_DUE = false;
 function draftResume(scope) {
   PENDING_RESUME = scope === "exam" ? "exam" : "normal";
   if ((location.hash || "") === "#/paper") renderPaper();
@@ -560,6 +561,7 @@ async function renderOverview() {
   const [s, st, pl, drafts, cfg] = await Promise.all([
     api("/api/stats"), api("/api/study-time"), api("/api/study-plan"), DraftPaper.list(),
     api("/api/settings").catch(() => null)]);   // UX-02：读 AI 配置状态；失败不影响首页
+  const primaryAction = homePrimaryAction({ drafts, stats: s });
   const graded = s.answers_graded ?? s.answers_total;
   const rate = graded ? Math.round(s.answers_correct / graded * 100) : 0;
   const lt = new Date();
@@ -600,6 +602,7 @@ async function renderOverview() {
   }
 
   view.innerHTML = `
+    ${homeCtaHtml(primaryAction)}
     ${setupPanel(s, cfg)}
     ${remindBanner}
     ${countdownBanner(s.exam_date, s.days_left)}
@@ -715,10 +718,50 @@ async function renderOverview() {
 
   $$(".stat-card.link").forEach(el => el.onclick = () => (location.hash = "#/" + el.dataset.go));
   $("#recGo").onclick = () => (location.hash = "#/paper/adaptive");
+  bindHomeCta(primaryAction);
   bindDraftCard(view);   // N1：续做卡片「继续 / 放弃」
   bindSetupPanel();      // UX-02：首次使用提示的关闭按钮
   if (location.hash === "#/overview") view.querySelector(".page-title").textContent = "详细学习总览";
   return {s, st, pl};
+}
+
+/* 首页主操作：一次点击进入对应任务；组卷/拉队列期间防重复提交，失败保留重试 */
+function bindHomeCta(action) {
+  const btn = $("#homeCtaBtn");
+  if (!btn) return;
+  const msg = $("#homeCtaMsg");
+  let busy = false;
+  btn.onclick = async () => {
+    if (busy) return;
+    if (msg) msg.textContent = "";
+    if (action.kind === "draft") { draftResume(action.scope); return; }
+    if (action.kind === "import") { location.hash = "#/import"; return; }
+    if (action.kind === "cards") { PENDING_CARDS_DUE = true; location.hash = "#/cards"; return; }
+    if (action.kind === "recommend") { location.hash = "#/paper/adaptive"; return; }
+    if (action.kind === "review") {
+      busy = true;
+      const old = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "正在准备…";
+      try {
+        const r = await api("/api/reviews");
+        const items = r.items || [];
+        if (!items.length) {
+          if (msg) msg.textContent = "今天没有到期错题，已刷新";
+          route();
+          return;
+        }
+        setQueue(items.map(i => i.id));
+        location.hash = `#/doc/${items[0].id}/answer`;
+      } catch (e) {
+        if (msg) msg.textContent = "加载失败，请重试";
+        toast("加载失败：" + e.message);
+      } finally {
+        busy = false;
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+      }
+    }
+  };
 }
 
 /* =====================================================
@@ -2552,37 +2595,51 @@ async function renderPaper(auto = "") {
   });
   $$("#pExam .type-check").forEach(t => t.onclick = () => t.classList.toggle("on"));
 
+  let genBusy = false;
   $("#gen").onclick = async () => {
-    // 只用 kdPicked（选中态），不再信任输入框裸文本，防止用户敲了一半就去点组卷
-    const mode = ($("#pMode .type-check.on") || {}).dataset?.m || "adaptive";
-    const payload = {
-      module: $("#pModule").value, kaodian: kdPicked, n: +$("#pN").value || 10,
-    };
-    const path = mode === "adaptive" ? "/api/paper/adaptive"
-      : mode === "sequential" ? "/api/paper/sequential" : "/api/paper";
-    const res = await api(path, payload);
-    const hint = $("#genMsg");
-    if (!res.ids.length) {
-      if (hint) hint.textContent = "该范围内没有真题，换个模块或考点试试";
-      return toast("该范围内没有真题");
-    }
-    // 题量不足会由后端从题库逐级补真题（绝不 AI 生成），这里把补齐口径说清楚
-    if (hint) {
-      const want = res.requested || res.ids.length;
-      const pool = typeof res.strict_pool === "number" ? res.strict_pool : want;
-      if (res.ids.length < want) {
-        hint.style.color = "var(--amber)";
-        hint.textContent = `题库真题不足：要 ${want} 道，只凑到 ${res.ids.length} 道（全部取自题库，未用 AI 生成）`;
-      } else if (pool < want) {
-        hint.style.color = "var(--ink-3)";
-        hint.textContent = `该范围严格匹配只有 ${pool} 道，已按「同考点大类 → 同模块 → 全库」补到 ${res.ids.length} 道（全部取自题库，未用 AI 生成）`;
-      } else {
-        hint.textContent = "";
+    if (genBusy) return;
+    const btn = $("#gen");
+    const oldText = btn.textContent;
+    genBusy = true;
+    btn.disabled = true;
+    btn.textContent = "组卷中…";
+    try {
+      // 只用 kdPicked（选中态），不再信任输入框裸文本，防止用户敲了一半就去点组卷
+      const mode = ($("#pMode .type-check.on") || {}).dataset?.m || "adaptive";
+      const payload = {
+        module: $("#pModule").value, kaodian: kdPicked, n: +$("#pN").value || 10,
+      };
+      const path = mode === "adaptive" ? "/api/paper/adaptive"
+        : mode === "sequential" ? "/api/paper/sequential" : "/api/paper";
+      const res = await api(path, payload);
+      const hint = $("#genMsg");
+      if (!res.ids.length) {
+        if (hint) hint.textContent = "该范围内没有真题，换个模块或考点试试";
+        return toast("该范围内没有真题");
       }
+      // 题量不足会由后端从题库逐级补真题（绝不 AI 生成），这里把补齐口径说清楚
+      if (hint) {
+        const want = res.requested || res.ids.length;
+        const pool = typeof res.strict_pool === "number" ? res.strict_pool : want;
+        if (res.ids.length < want) {
+          hint.style.color = "var(--amber)";
+          hint.textContent = `题库真题不足：要 ${want} 道，只凑到 ${res.ids.length} 道（全部取自题库，未用 AI 生成）`;
+        } else if (pool < want) {
+          hint.style.color = "var(--ink-3)";
+          hint.textContent = `该范围严格匹配只有 ${pool} 道，已按「同考点大类 → 同模块 → 全库」补到 ${res.ids.length} 道（全部取自题库，未用 AI 生成）`;
+        } else {
+          hint.textContent = "";
+        }
+      }
+      const examMode = !!($("#pExam .type-check.on"));
+      const minutes = +$("#pMin").value || 0;
+      runPaper(res.ids, examMode ? { examMode: true, minutes, fullscreen: true, title: "考场模式" } : {});
+    } catch (e) {
+      toast("组卷失败：" + e.message);
+    } finally {
+      genBusy = false;
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = oldText; }
     }
-    const examMode = !!($("#pExam .type-check.on"));
-    const minutes = +$("#pMin").value || 0;
-    runPaper(res.ids, examMode ? { examMode: true, minutes, fullscreen: true, title: "考场模式" } : {});
   };
 
   // N1 断点续做：从首页「继续上次」进来时，直接把草稿载入 paperBody
@@ -4949,6 +5006,10 @@ async function renderCards() {
   };
   const dueBtn = $("#cDue");
   if (dueBtn) dueBtn.onclick = () => startList(dueCards);
+  if (PENDING_CARDS_DUE) {
+    PENDING_CARDS_DUE = false;
+    if (dueCards.length) startList(dueCards);
+  }
 
   /* ---- 不会词本：最近自评“不会/模糊”的词，记录 + 专项练习 ---- */
   $("#cWeak").onclick = renderWeak;
@@ -5016,11 +5077,23 @@ async function renderCards() {
 const EBB_STAGES = ["1 天后", "2 天后", "4 天后", "7 天后", "15 天后", "30 天后"];
 
 async function renderReview() {
-  const [res, dueCards, prog, dash, weak] = await Promise.all([
-    api("/api/reviews"), api("/api/due-cards"), api("/api/cards/progress"),
-    api("/api/review/dashboard"),
-    api("/api/essay/weak?due_only=1&limit=50").catch(() => ({ items: [] })),
-  ]);
+  let res, dueCards, prog, dash, weak;
+  try {
+    [res, dueCards, prog, dash, weak] = await Promise.all([
+      api("/api/reviews"), api("/api/due-cards"), api("/api/cards/progress"),
+      api("/api/review/dashboard"),
+      api("/api/essay/weak?due_only=1&limit=50").catch(() => ({ items: [] })),
+    ]);
+  } catch (e) {
+    view.innerHTML = `<div class="panel" style="margin-top:24px">
+      <h3>今日复习加载失败</h3>
+      <p style="color:var(--ink-2);font-size:calc(14px * var(--fs))">${esc((e && e.message) || "请稍后重试")}</p>
+      <button class="btn btn-primary" id="rvRetry" type="button">重试</button>
+    </div>`;
+    const rb = $("#rvRetry");
+    if (rb) rb.onclick = () => renderReview();
+    return;
+  }
   const items = res.items;
   const dueList = dueCards.items || [];
   const dueWeak = (weak && weak.items) || [];
@@ -5098,15 +5171,21 @@ async function renderReview() {
 
   const startBtn = $("#startReview");
   if (startBtn) startBtn.onclick = () => {
+    markReviewDone();
     setQueue(items.map(i => i.id));
     location.hash = `#/doc/${items[0].id}/answer`;
   };
   $$(".doc-list .doc-item").forEach(el =>
     el.onclick = () => {
+      markReviewDone();
       setQueue(items.map(i => i.id));
       location.hash = `#/doc/${el.dataset.id}/answer`;
     });
   $("#dashWrong").onclick = () => { location.hash = "#/wrong"; };
+  if (location.hash.includes("/weak")) {
+    const wp = $("#weakPanel");
+    if (wp) wp.scrollIntoView({ block: "start" });
+  }
 
   async function openWeak(id) {
     const box = $("#weakReviewBox");
@@ -8943,6 +9022,7 @@ async function renderHome() {
   const [{s, st, pl}, recent] = await Promise.all([renderOverview(), api("/api/history?limit=3").catch(() => ({items:[]}))]);
   const keep = sel => view.querySelector(sel);
   const setup = keep(".setup-panel"), countdown = keep(".countdown");
+  const cta = keep("#homeCta");
   const drafts = [...view.querySelectorAll(".draft-resume")];
   const goal = keep(".goal-panel"), rec = keep("#recGo");
   const plan = (pl.summary.today || []);
@@ -8950,6 +9030,7 @@ async function renderHome() {
   const frame = document.createElement("div");
   frame.className = "study-home";
   frame.innerHTML = `${StudyLayout.header("今日书房", "先完成今天的学习，再看长期的进步。")}
+    <div data-slot="cta"></div>
     <div data-slot="countdown"></div><div data-slot="resume"></div>
     <div class="study-home-columns"><section class="panel study-tasks"><div class="study-section-head"><h2>今日学习安排</h2><a href="#/plan">查看计划 →</a></div>
       ${task("到期错题复习", `${s.review_due} 道到期题目 · 先巩固再练习`, "#/review", "开始复习")}
@@ -8963,6 +9044,7 @@ async function renderHome() {
       <div data-slot="goal"></div><section class="panel"><div class="study-section-head"><h2>常用工具</h2><span class="study-muted" style="font-size:calc(11.5px * var(--fs))">可自定义</span></div><div class="study-quick-grid" id="quickTools"></div><div id="quickPicker"></div></section>
     </aside></div><section class="panel"><div class="study-section-head"><h2>最近学习</h2><a href="#/history">全部记录 →</a></div>${recent.items.length ? recent.items.map(it=>`<a class="study-recent-row" href="#/doc/${Number(it.doc_id)}"><span><b>${esc(it.title)}</b><small>${esc(it.module || "")} · ${it.correct ? "答对" : "答错"}</small></span><span>回顾解析 →</span></a>`).join("") : `<p class="study-muted">还没有作答记录，完成练习后可在这里回顾。</p>`}<a class="study-more" href="#/overview">详细学习总览：趋势、模块正确率与高频错题 →</a></section><div data-slot="setup"></div>`;
   const slot = key => frame.querySelector(`[data-slot="${key}"]`);
+  if (cta) slot("cta").append(cta);
   if (setup) slot("setup").append(setup);
   if (countdown) slot("countdown").append(countdown);
   drafts.forEach(d=>slot("resume").append(d));
@@ -9029,11 +9111,63 @@ function bindQuickTools() {
   draw();
 }
 
-function renderStudyCenter(kind) {
-  const titles = {review:["复习巩固","先复习到期内容，再巩固薄弱考点。"],knowledge:["知识资料","公式、考点与时政，按内容查找。"],reports:["学习报告","从学习记录与趋势中，找到下一步方向。"],manage:["题库管理","检索题目、导入题源与处理疑点。"]};
+async function renderStudyCenter(kind) {
+  if (kind === "review") return renderReviewCenterDesktop();
+  const titles = {knowledge:["知识资料","公式、考点与时政，按内容查找。"],reports:["学习报告","从学习记录与趋势中，找到下一步方向。"],manage:["题库管理","检索题目、导入题源与处理疑点。"]};
   const [title,desc] = titles[kind];
   view.innerHTML = StudyLayout.header(title,desc) + (kind === "reports" ? `<section class="panel study-resume"><div><h2>详细学习总览</h2><p class="study-muted">完整保留原首页的统计、趋势图、错因分布与高频错题。</p></div><a class="btn btn-primary" href="#/overview">查看全部数据 →</a></section>` : "") + StudyLayout.cards(kind);
   if (kind === "manage") view.insertAdjacentHTML("beforeend", `<section class="panel study-center-note"><h2>同步与备份</h2><p class="study-muted">备份恢复、WebDAV 同步、外观、提醒与数据清理统一在设置中。</p><a class="btn" href="#/settings">设置与数据 →</a></section>`);
+}
+
+/* 复习巩固（桌面）：顶部今日到期三类队列 + 下方去重后的工具目录 */
+async function renderReviewCenterDesktop() {
+  view.innerHTML = StudyLayout.header("复习巩固", "先复习到期内容，再巩固薄弱考点。") +
+    `<div id="rvCenterBody"><div class="panel"><p class="study-muted">正在读取今日到期队列…</p></div></div>`;
+  const body = $("#rvCenterBody");
+  const draw = async () => {
+    if (!body || !body.isConnected) return;
+    body.innerHTML = `<div class="panel" aria-busy="true"><p class="study-muted">正在读取今日到期队列…</p></div>`;
+    let rv, cards, weak;
+    try {
+      [rv, cards, weak] = await Promise.all([
+        api("/api/reviews"), api("/api/due-cards"),
+        api("/api/essay/weak?due_only=1&limit=1"),
+      ]);
+    } catch (e) {
+      if (!body.isConnected) return;
+      body.innerHTML = `<div class="panel"><h2>今日到期加载失败</h2><p class="study-muted">${esc((e && e.message) || "请稍后重试")}</p><button class="btn btn-primary" id="rvCenterRetry" type="button">重试</button></div>`;
+      const rb = $("#rvCenterRetry");
+      if (rb) rb.onclick = draw;
+      return;
+    }
+    if (!body.isConnected) return;
+    const dueWrong = (rv.items || []).length;
+    const dueCards = (cards.items || []).length;
+    const dueWeak = Number(((weak && weak.summary) || {}).due || 0);
+    const total = dueWrong + dueCards + dueWeak;
+    const done = reviewDoneToday();
+    const head = total > 0 ? `共 ${total} 项待复习` : (done ? "今日复习已完成" : "今天没有到期任务");
+    const desc = total > 0 ? `共 ${total} 项到期，按自己的节奏逐项清理。`
+      : (done ? "今天的到期内容已处理完，有新错题会自动进入复习计划。"
+        : "保持节奏，做新题错题都会自动进入复习计划。");
+    const q = (href, label, num, unit, hint) =>
+      `<a class="due-queue${num > 0 ? " has-due" : ""}" href="${href}">
+        <span class="due-queue-label">${esc(label)}</span>
+        <b class="due-queue-num">${num}</b>
+        <small>${esc(unit)} · ${esc(hint)}</small>
+      </a>`;
+    body.innerHTML = `<section class="panel study-resume" id="dueSummary">
+        <div><span class="study-eyebrow">今日到期</span><h2>${esc(head)}</h2><p class="study-muted">${esc(desc)}</p></div>
+      </section>
+      <div class="due-queues">
+        ${q("#/review", "到期错题", dueWrong, "道", "按记忆曲线到期")}
+        ${q("#/cards", "到期词卡", dueCards, "张", "翻面自评更新排期")}
+        ${q("#/review/weak", "申论失分点", dueWeak, "条", "补写并自评")}
+      </div>
+      <div class="study-section-head"><h2>复习工具</h2></div>
+      ${StudyLayout.cards("review", false, ["review", "cards"])}`;
+  };
+  await draw();
 }
 
 async function renderPracticeCenter(tab) {

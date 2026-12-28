@@ -5,7 +5,7 @@
   --panel: #fbf8f1;
   --ink: #23201a;
   --ink-2: #55503f;
-  --ink-3: #8a8271;
+  --ink-3: #6f6656;
   --line: #ddd4c2;
   --line-soft: #e7dfd0;
   --cinnabar: #8c2b21;
@@ -46,7 +46,7 @@
    html[data-theme] 由 N5 共享块（m.js）与 index.html 里的防闪烁内联脚本设置。 */
 html[data-theme="dark"] {
   --paper: #201d18;  --paper-2: #2a2620;  --panel: #262218;
-  --ink: #e9e2d3;    --ink-2: #b9b0a0;    --ink-3: #857c6c;
+  --ink: #e9e2d3;    --ink-2: #b9b0a0;    --ink-3: #a29886;
   --line: rgba(233, 226, 211, .14);
   --line-soft: rgba(233, 226, 211, .09);
 
@@ -494,6 +494,11 @@ h2.sec { font-family: var(--serif); font-size: calc(15px * var(--fs)); color: va
   font-size: calc(12.5px * var(--fs));
 }
 #guestBar a { color: #f8e6b8; text-decoration: none; font-weight: 600; white-space: nowrap; }
+/* 游客提示条与底栏 / 答题操作条 / 速记条留出空间，不叠压 */
+body:has(#guestBar:not([hidden])) #view { padding-bottom: calc(124px + env(safe-area-inset-bottom)); }
+body:has(#guestBar:not([hidden])):has(.q-bottom-bar) #view { padding-bottom: calc(190px + env(safe-area-inset-bottom)); }
+body:has(.q-bottom-bar) #guestBar { bottom: calc(68px + env(safe-area-inset-bottom)); }
+body.hint-on #guestBar { bottom: calc(128px + env(safe-area-inset-bottom)); }
 
 /* 登录/注册页 */
 .auth { max-width: 420px; margin: 0 auto; padding-top: 4vh; }
@@ -1369,8 +1374,13 @@ body { font-size: var(--base-font); }
   box-shadow: var(--shadow);
 }
 .hint-bar span { flex: 1; line-height: 1.45; }
-.hint-bar b { cursor: pointer; font-size: calc(14px * var(--fs)); opacity: .8; }
-.hint-bar b:active { opacity: 1; }
+.hint-bar b, .hint-bar .hint-close {
+  cursor: pointer; font-size: calc(14px * var(--fs)); opacity: .8;
+  background: none; border: 0; color: inherit; padding: 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 30px; min-height: 30px; font-family: inherit;
+}
+.hint-bar b:active, .hint-bar .hint-close:active { opacity: 1; }
 body.hint-on #view { padding-bottom: calc(150px + env(safe-area-inset-bottom)); }
 
 /* ========== AI 双轨制：Key 引导 / 入口提示 / 对照自评 ========== */

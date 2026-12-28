@@ -100,38 +100,26 @@ def test_no_new_backend_endpoint_for_setup():
     assert "/api/setup" not in main_src, "不应新增首次使用专用端点"
 
 
-# ---------- UX-03 每日开门题引导 ----------
+# ---------- UX-03 每日一题改为可选热身（双端页面优化设计 P0） ----------
 
-EXPECTED_LOCKED = {
-    "training", "practice", "paper", "logic", "formula", "speed", "wordfill",
-    "cards", "review", "wrong", "marks", "exam", "shizheng",
-}
-
-
-def test_daily_locked_set_unchanged(m_src):
-    """受限页面集合不得被增删（细则明确禁止改变拦截范围）。"""
-    m = re.search(r"const DAILY_LOCKED = new Set\(\[(.*?)\]\)", m_src, re.S)
-    assert m, "找不到 DAILY_LOCKED 定义"
-    got = set(re.findall(r'"([^"]+)"', m.group(1)))
-    assert got == EXPECTED_LOCKED, f"受限页面集合被改动：{got ^ EXPECTED_LOCKED}"
-
-
-def test_daily_guard_still_intercepts(m_src):
-    """路由守卫仍成立：未完成开门题 → 拦截并回首页。"""
-    assert re.search(r"DAILY_DONE\s*===\s*false\s*&&\s*DAILY_LOCKED\.has\(name\)", m_src), \
-        "开门题路由守卫条件被改动"
+def test_daily_guard_removed(m_src):
+    """每日一题改为可选热身：路由不再拦截，也不再保留旧弹窗与受限集合。"""
+    assert "DAILY_LOCKED" not in m_src, "不应再保留受限路由集合"
+    assert "dailyDoorPrompt" not in m_src, "不应再保留拦截弹窗"
     route_body = fn_src(m_src, "route")
-    assert "dailyDoorPrompt()" in route_body, "route 未调用开门题提示"
-    assert 'location.hash = "#/home"' in route_body, "拦截后未回到首页（放行范围被改）"
+    assert "DAILY_DONE === false" not in route_body, "路由仍按每日一题未完成拦截"
+    assert 'location.hash = "#/home"' not in route_body, "拦截后仍会跳回首页"
 
 
-def test_daily_prompt_has_action(m_src):
-    """提示可读且带「开始今日一题」直达入口，仍走现有每日一题流程。"""
-    body = fn_src(m_src, "dailyDoorPrompt")
-    assert "开始今日一题" in body, "提示缺少开始按钮文案"
-    assert "每日开门题" in body, "提示未解释每日开门题规则"
-    assert 'api("/api/paper"' in body and "daily: true" in body, \
-        "提示未复用现有每日一题组卷流程"
+def test_daily_warmup_start_and_skip(m_src):
+    """首页保留抽题与跳过入口；抽题仍走现有每日一题流程。"""
+    body = fn_src(m_src, "renderLearningSummary")
+    assert 'id="dailyGo"' in body, "缺少「抽今日一题」入口"
+    assert 'id="dailySkip"' in body, "缺少「今天跳过」入口"
+    assert 'api("/api/paper", { n: 1 })' in body, "未复用现有每日一题组卷流程"
+    assert 'runPaper(r.ids, { title: "每日一题", daily: true })' in body, \
+        "每日一题作答/结算参数被改动"
+    assert 'Pref.set("dskip", todayStr())' in m_src, "跳过未记录当天偏好"
 
 
 # ---------- UX-04 提示语义 ----------
