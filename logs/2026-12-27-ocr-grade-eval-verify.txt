@@ -155,3 +155,23 @@ OGE-003 回归：
 - python tools/check_content.py --db assets/content-sample.db --strict：退出 0
 - python scripts/eval_ai.py --min-score 95：38/38，100.00 分
 - python tools/check_license_guard.py：通过
+
+§7 OGE-004 无真题固定评分要点缓存（2026-12-28）
+--------------------------------------------
+实现：essay_rubric 新增 build_rubric_messages / parse_rubric_json / render_rubric_reference / rubric_cache_key；
+      db 新增 get_essay_rubric / save_essay_rubric（_meta，前缀 essay_rubric:）；
+      桌面 api_essay_grade 与移动 _essay_grade 接入；生成失败/无材料回落原 AI 自拟；结果事件新增 rubric_cached。
+三题独立复测（无真题模式，--rubric-cache，各 3 次）：
+  default：python scripts/eval_grade_consistency.py --case default --runs 3 --no-bank --rubric-cache .tmp/rubric_cache_default.json --label default_rubric_cache --report-json logs/eval_20261228_grade_default_rubric.json --report-md logs/eval_20261228_grade_default_rubric.md
+    固定要点 8 条；总分 13 / 12.5 / 13；std 0.24；精确 Jaccard 最低 1.00；人工参考 13；均分偏差 -0.17；要点字面覆盖 2/4；判定达标
+  gx：python scripts/eval_grade_consistency.py --case gx --runs 3 --no-bank --rubric-cache .tmp/rubric_cache_gx.json --label gx_rubric_cache --report-json logs/eval_20261228_grade_gx_rubric.json --report-md logs/eval_20261228_grade_gx_rubric.md
+    固定要点 7 条；总分 15 / 14.5 / 15；std 0.24；精确 Jaccard 最低 1.00；人工参考 14；均分偏差 +0.83；要点字面覆盖 4/4；判定达标
+  fj：python scripts/eval_grade_consistency.py --case fj --runs 3 --no-bank --rubric-cache .tmp/rubric_cache_fj.json --label fj_rubric_cache --report-json logs/eval_20261228_grade_fj_rubric.json --report-md logs/eval_20261228_grade_fj_rubric.md
+    固定要点 7 条；总分 14 / 13.5 / 14；std 0.24；精确 Jaccard 最低 1.00；人工参考 12.5；均分偏差 +1.33；要点字面覆盖 0/3（字面口径）；判定达标
+OGE-004 回归：
+- python -m pytest tests -q：1531 passed, 1 warning in 81.55s（新增 4 条测试）
+- python -m ruff check .：All checks passed
+- python scripts/e2e_mobile.py：通过
+- python tools/check_content.py --db assets/content-sample.db --strict：退出 0（240 道，严重 0，提示 14）
+- python scripts/eval_ai.py --min-score 95：38/38，100.00 分
+- python tools/check_license_guard.py：通过
