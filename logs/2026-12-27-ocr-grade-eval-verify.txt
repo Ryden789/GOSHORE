@@ -175,3 +175,23 @@ OGE-004 回归：
 - python tools/check_content.py --db assets/content-sample.db --strict：退出 0（240 道，严重 0，提示 14）
 - python scripts/eval_ai.py --min-score 95：38/38，100.00 分
 - python tools/check_license_guard.py：通过
+
+§8 OGE-005 生产视觉 OCR 合成样本评测（2026-12-28）
+--------------------------------------------
+实现：tools/ocr_toolkit/engine.py 新增 deepseek 引擎（app.ocr.recognize，密钥仅内存读取设置/环境变量）；
+      run_eval.py 版本字段改用 engine_version；tests/test_ocr_eval.py 新增封装单测（不联网）。
+命令：python tools/ocr_toolkit/run_eval.py --engines deepseek --out-json logs/eval_20261228_ocr_v2_deepseek.json --out-md logs/eval_20261228_ocr_v2_deepseek.md
+结果：deepseek-vision（deepseek-flash）成功 20/20，字准确率 100.00%，CER 0.00%，需人工修改 0.0 字符/份，
+      平均耗时 2728 ms，P95 3180 ms，初始化 49 ms；四类（工整/弱光/快速/涂改）字准确率均 100.00%。
+      行准确率 0.00% 为口径差异：生产 prompt 按自然段输出（输出行数 1/5/6，金标为 17–18 视觉换行行）；
+      字符级 20 份编辑距离均为 0；e01 输出 6 段长度 [88,89,87,103,105,91] 与金标 6 段一致。
+对比 RapidOCR v2（logs/eval_20261227_ocr_v2_rapid.md）：99.51%/CER 0.49%，需人工修改 2.8 字符/份，
+      涂改类 98.05%/CER 1.95%/行准确率 44.71%/需人工修改 11.0；平均耗时 3481 ms。
+真实照片定性冒烟：本会话工作区未找到此前两张真实照片，未复测、不伪造结果；保留待补。
+OGE-005 回归：
+- python -m pytest tests -q：1532 passed, 1 warning in 87.37s（新增 1 条测试）
+- python -m ruff check .：All checks passed
+- python scripts/e2e_mobile.py：通过
+- python tools/check_content.py --db assets/content-sample.db --strict：退出 0（240 道，严重 0，提示 14）
+- python scripts/eval_ai.py --min-score 95：38/38，100.00 分
+- python tools/check_license_guard.py：通过
