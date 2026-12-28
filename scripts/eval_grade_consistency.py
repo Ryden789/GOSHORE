@@ -204,6 +204,49 @@ async def grade_once(category: str, total: float, reference: str,
     return essay_rubric.parse_grade_json(raw)
 
 
+def _load_rubric_cache(path: str) -> dict:
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_rubric_cache(path: str, cache: dict) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+async def resolve_cached_rubric(category: str, total: float, question: str,
+                                material: str, cache_path: str) -> tuple[str, bool]:
+    """无真题模式：按题目+材料取缓存固定要点；缺失则生成一次并落盘。"""
+    if not cache_path or not material.strip():
+        return "", False
+    cache = _load_rubric_cache(cache_path)
+    key = essay_rubric.rubric_cache_key(category, total, question, material)
+    cached = cache.get(key)
+    if isinstance(cached, str) and cached.strip():
+        return cached, True
+    try:
+        raw = await ai.chat_once(
+            essay_rubric.build_rubric_messages(category, total, question, material), 0.2)
+    except RuntimeError:
+        return "", False
+    points = essay_rubric.parse_rubric_json(raw, total)
+    if not points:
+        return "", False
+    ref = essay_rubric.render_rubric_reference(points)
+    cache[key] = ref
+    _save_rubric_cache(cache_path, cache)
+    return ref, True
+
+
 def parse_human_points(raw: str) -> list[str]:
     return [x.strip() for x in re.split(r"[,，;；\n]+", raw or "") if x.strip()]
 
@@ -312,7 +355,8 @@ def render_report_md(report: dict) -> str:
     lines.append(f"- 固定输入：用例 `{report.get('case', 'default')}`，题型 `{report['params']['category']}`，"
                  f"满分 {report['params']['total']:g}，连批 {report['params']['runs']} 次，"
                  f"采分点来源 `{report['reference_origin']}`"
-                 + ("（A/B 临时关闭材料一致性约束）" if report["params"].get("legacy_guard") else ""))
+                 + ("（A/B 临时关闭材料一致性约束）" if report["params"].get("legacy_guard") else "")
+                 + ("（固定评分要点缓存生效）" if report["params"].get("rubric_cached") else ""))
     lines.append(f"- 可复跑参数：`{report['params']['command']}`")
     lines.append("- 说明：稳定性与准确性分开报告；准确性以固定人工参考核对，不把模型输出当金标。")
     lines.append("")
@@ -415,6 +459,8 @@ def main() -> int:
     ap.add_argument("--label", default="", help="报告标签，如 with_bank / no_bank")
     ap.add_argument("--report-json", default="", help="机读报告输出路径")
     ap.add_argument("--report-md", default="", help="人读报告输出路径")
+    ap.add_argument("--rubric-cache", default="",
+                    help="无真题模式固定评分要点缓存文件（首次生成并落盘，后续复用）")
     args = ap.parse_args()
 
     case = get_case(args.case)
@@ -435,7 +481,12 @@ def main() -> int:
         return 2
 
     reference, origin = resolve_reference(category, not args.no_bank, question, material)
+    rubric_cached = False
+    if origin == "ai_generated" and args.rubric_cache and material.strip():
+        reference, rubric_cached = asyncio.run(resolve_cached_rubric(
+            category, total, question, material, args.rubric_cache))
     print(f"用例：{args.case} · 采分点来源：{'真题库固定子项' if origin == 'exam_bank' else 'AI 自拟'}"
+          + ("（固定要点缓存）" if rubric_cached else "")
           + (f"（{len(reference.splitlines())} 条子项）" if reference else ""),
           file=sys.stderr)
 
@@ -499,6 +550,8 @@ def main() -> int:
                 "human_score": human_score,
                 "human_points": human_points,
                 "human_note": human_note,
+                "rubric_cached": rubric_cached,
+                "rubric_cache": args.rubric_cache,
                 "command": "python scripts/eval_grade_consistency.py " + " ".join(sys.argv[1:]),
             },
             "reference_origin": origin,

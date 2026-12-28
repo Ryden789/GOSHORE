@@ -2914,12 +2914,41 @@ async def api_essay_grade(b: EssayGradeIn):
         # 重新分摊分值，等于把固定清单又改回浮动清单。
         total = max(1, int(round(float(hit.get("full_score") or total))))
 
-    messages = essay_rubric.build_grade_messages(
-        b.category, total, b.question, b.material, b.answer, reference)
+    # 无真题且无用户参考时：优先复用同题同材料缓存过的固定评分要点；
+    # 缓存缺失则在本次请求内先由题目+材料生成一次，再按固定要点批改。
+    rubric_cached = False
+    cache_key = ""
+    if ref_origin == "ai_generated" and b.material.strip():
+        cache_key = essay_rubric.rubric_cache_key(
+            b.category, total, b.question, b.material)
+        cached = db.get_essay_rubric(cache_key)
+        if cached:
+            reference = cached
+            rubric_cached = True
 
     buffer: list[str] = []
 
     async def gen():
+        nonlocal reference, rubric_cached
+        if ref_origin == "ai_generated" and not reference and b.material.strip():
+            yield _sse({"type": "phase", "text": "正在根据题目与材料拟定固定评分要点…"})
+            try:
+                raw_rubric = await ai.chat_once(
+                    essay_rubric.build_rubric_messages(
+                        b.category, total, b.question, b.material), 0.2)
+            except RuntimeError as e:
+                log.warning("固定评分要点生成失败，回落 AI 自拟：%s", e)
+                raw_rubric = ""
+            rubric_points = essay_rubric.parse_rubric_json(raw_rubric, total)
+            if rubric_points:
+                reference = essay_rubric.render_rubric_reference(rubric_points)
+                rubric_cached = True
+                try:
+                    db.save_essay_rubric(cache_key, reference)
+                except sqlite3.Error as e:
+                    log.warning("固定评分要点缓存失败：%s", e)
+        messages = essay_rubric.build_grade_messages(
+            b.category, total, b.question, b.material, b.answer, reference)
         yield _sse({"type": "phase", "text": "正在拆解得分点并逐条评分…"})
         async for kind, payload in ai.stream_chat_with_temp(messages, 0.2):
             if kind == "delta":
@@ -2948,7 +2977,8 @@ async def api_essay_grade(b: EssayGradeIn):
                 # 能看到「这次没进复习队列」。
                 log.warning("作文失分点入复习队列失败 gid=%s：%s", gid, e)
             ev = {"type": "result", "data": parsed, "total": total,
-                  "reference_origin": ref_origin}
+                  "reference_origin": ref_origin,
+                  "rubric_cached": bool(rubric_cached)}
             if ref_origin == "exam_bank" and hit:
                 ev["reference_exam"] = {
                     "exam_id": hit["exam_id"],

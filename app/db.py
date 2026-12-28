@@ -5075,6 +5075,37 @@ def _parse_grade_score(result: str) -> float:
     return float(m.group(1)) if m else 0.0
 
 
+def get_essay_rubric(key: str) -> str:
+    """读取无真题时缓存的固定评分要点文本；没有/读取失败返回空串。"""
+    if not key:
+        return ""
+    conn = connect()
+    try:
+        try:
+            row = conn.execute(
+                "SELECT value FROM _meta WHERE key=?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return ""
+        return (row["value"] if row else "") or ""
+    finally:
+        conn.close()
+
+
+def save_essay_rubric(key: str, value: str) -> None:
+    """缓存固定评分要点文本（存放在保留表 _meta，键带 essay_rubric: 前缀）。"""
+    if not key or not value:
+        return
+    conn = connect()
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS _meta (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute(
+            "INSERT OR REPLACE INTO _meta(key,value) VALUES(?,?)", (key, value))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def save_essay_grade(category: str, question: str, answer: str,
                      total_score: int, result: str, score: float | None = None,
                      level: str = "", points_json: str = "", dims_json: str = "",

@@ -2165,11 +2165,37 @@ class _Handler(BaseHTTPRequestHandler):
             total = 0
         total = total if 10 <= total <= 100 else rub["default_score"]
         reference = b.get("reference", "") or ""
-
-        messages = essay_rubric.build_grade_messages(
-            category, total, question, material, answer, reference)
+        rubric_cached = False
+        cache_key = ""
+        if not reference and material:
+            cache_key = essay_rubric.rubric_cache_key(
+                category, total, question, material)
+            cached = db.get_essay_rubric(cache_key)
+            if cached:
+                reference = cached
+                rubric_cached = True
 
         async def gen():
+            nonlocal reference, rubric_cached
+            if not reference and material:
+                yield "phase", "正在根据题目与材料拟定固定评分要点…"
+                try:
+                    raw_rubric = await ai.chat_once(
+                        essay_rubric.build_rubric_messages(
+                            category, total, question, material), 0.2)
+                except RuntimeError:
+                    raw_rubric = ""
+                rubric_points = essay_rubric.parse_rubric_json(raw_rubric, total)
+                if rubric_points:
+                    reference = essay_rubric.render_rubric_reference(rubric_points)
+                    rubric_cached = True
+                    try:
+                        with _lock:
+                            db.save_essay_rubric(cache_key, reference)
+                    except sqlite3.Error:
+                        pass
+            messages = essay_rubric.build_grade_messages(
+                category, total, question, material, answer, reference)
             yield "phase", "正在拆解得分点并逐条评分…"
             buffer = []
             async for kind, payload in ai.stream_chat_with_temp(messages, 0.2):
@@ -2198,7 +2224,8 @@ class _Handler(BaseHTTPRequestHandler):
                             gid, category, parsed.get("points"))
                     except (sqlite3.Error, ValueError):
                         pass
-                yield "result", {"data": parsed, "total": total}
+                yield "result", {"data": parsed, "total": total,
+                                 "rubric_cached": bool(rubric_cached)}
                 yield "saved", str(gid)
             elif raw:
                 with _lock:

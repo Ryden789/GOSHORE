@@ -9,6 +9,7 @@ L1（2026-10-26）起，评分口径蒸馏自 Shenlun.skill（MIT）的 scoring-
 writing-rules.md：子项级采分点、三档折算、踩点加分不倒扣、不查错别字与卷面。
 """
 
+import hashlib
 import json
 import re
 
@@ -314,6 +315,136 @@ MATERIAL_GUARD_NOTE = (
     "若在给定材料中找不到依据，不得作为扣分或判缺失的理由；"
     "给定材料为空时，仅按题目与作答本身判定。"
 )
+
+RUBRIC_JSON_SPEC = """【输出格式】严格只输出一个 JSON 对象（不要 markdown 代码块、不要多余文字）：
+{
+  "points": [
+    {"name": "概括词", "full": 3, "evidence": "材料中的依据，不超过60字"}
+  ]
+}
+字段要求：
+- points：5~8 条，按材料出现顺序排列；
+- name：4~10 字概括词，优先使用材料原词；禁止序号、标点、书名号和整句；同一份清单保持同一粒度；
+- full：正数，保留 0.5 精度；所有 full 之和必须等于本题满分；
+- evidence：该要点在给定材料中的依据（不超过 60 字）。"""
+
+
+def build_rubric_messages(category: str, total: int, question: str,
+                          material: str) -> list[dict]:
+    """构造「无真题时先拟定固定评分要点」的 messages（不包含考生作答）。"""
+    r = RUBRICS.get(category)
+    if not r:
+        raise KeyError(category)
+    system = (
+        "你是公务员申论/综应阅卷组命题专家，负责为题目拟定固定评分要点清单。"
+        "你只输出 JSON，不批改任何作答。"
+    )
+    spec = RUBRIC_JSON_SPEC.replace("本题满分", f"本题满分 {total:g} 分")
+    user = (
+        f"请只根据下面题目与给定材料，为本题拟定固定评分要点清单（不依赖任何考生作答）。\n"
+        f"题型：{r['name']}，满分 {total:g} 分。\n\n"
+        f"【评分细则】\n{r['rubric']}\n\n"
+        f"{spec}\n\n"
+        f"【题目】\n{question.strip()[:3000]}\n\n"
+        f"【给定材料】\n{material.strip()[:MATERIAL_LIMIT]}"
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def _normalize_rubric_fulls(points: list[dict], total: float) -> list[float] | None:
+    """把各点 full 归一到满分（0.5 精度），避免模型给的子项之和不等于满分。"""
+    if not points or total <= 0:
+        return None
+    vals = [max(0.5, float(p.get("full") or 0.0)) for p in points]
+    raw_sum = sum(vals)
+    if raw_sum <= 0:
+        return None
+    scaled = [max(0.5, round(v * total / raw_sum * 2) / 2) for v in vals]
+    diff = round((total - sum(scaled)) * 2) / 2
+    guard = 0
+    while abs(diff) >= 0.5 and guard < 1000:
+        step = 0.5 if diff > 0 else -0.5
+        for i in range(len(scaled) - 1, -1, -1):
+            if scaled[i] + step >= 0.5:
+                scaled[i] = round((scaled[i] + step) * 2) / 2
+                diff = round((diff - step) * 2) / 2
+                break
+        else:
+            break
+        guard += 1
+    return scaled
+
+
+def parse_rubric_json(raw: str, total: float) -> list[dict] | None:
+    """解析固定评分要点 JSON；无效或不足 3 条返回 None（调用方回落原自拟路径）。"""
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"```\s*$", "", text).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start:end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    raw_points = data.get("points")
+    if not isinstance(raw_points, list):
+        return None
+    points: list[dict] = []
+    seen: set[str] = set()
+    for p in raw_points[:12]:
+        if not isinstance(p, dict):
+            continue
+        name = str(p.get("name", "")).strip()[:60]
+        key = re.sub(r"\s+", "", name)
+        if not name or not key or key in seen:
+            continue
+        try:
+            full = float(p.get("full"))
+        except (TypeError, ValueError):
+            continue
+        if full <= 0:
+            continue
+        seen.add(key)
+        points.append({
+            "name": name,
+            "full": full,
+            "evidence": str(p.get("evidence", "")).strip()[:200],
+        })
+    if len(points) < 3:
+        return None
+    fulls = _normalize_rubric_fulls(points, float(total))
+    if not fulls:
+        return None
+    for p, full in zip(points, fulls):
+        p["full"] = full
+    return points
+
+
+def render_rubric_reference(points: list[dict]) -> str:
+    """把固定评分要点渲染成 build_grade_messages 可识别的子项文本。"""
+    lines = []
+    for i, p in enumerate(points, 1):
+        line = f"{i}. {p['name']} —— {float(p['full']):g}分"
+        if p.get("evidence"):
+            line += f"（材料依据：{p['evidence']}）"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def rubric_cache_key(category: str, total: float, question: str, material: str) -> str:
+    """同题同材料同满分的固定 rubric 缓存键。"""
+    norm = lambda s: re.sub(r"\s+", " ", (s or "").strip())
+    raw = f"{category}|{float(total):g}|{norm(question)}|{norm(material)}"
+    return "essay_rubric:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
 
 
 def build_grade_messages(category: str, total: int, question: str, material: str,

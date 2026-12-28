@@ -328,6 +328,79 @@ def test_grade_endpoint_marks_ai_generated(client, monkeypatch):
     assert db.list_essay_grades()[0]["total_score"] == 20
 
 
+# ---------------- OGE-004：无真题固定评分要点缓存 ----------------
+
+def test_build_rubric_messages_excludes_answer():
+    msgs = essay_rubric.build_rubric_messages(
+        "sl_guina", 15, "请概括做法", "材料一：推进产业发展。")
+    assert "拟定固定评分要点" in msgs[1]["content"]
+    assert "【考生作答】" not in msgs[1]["content"]
+    assert "满分 15 分" in msgs[1]["content"]
+
+
+def test_parse_rubric_json_normalizes_and_dedupes():
+    raw = ("```json\n" + json.dumps({"points": [
+        {"name": "成本上升", "full": 3, "evidence": "材料一"},
+        {"name": "成本上升", "full": 3, "evidence": "重复"},
+        {"name": "技术标准", "full": 3, "evidence": "材料二"},
+        {"name": "隐私保护", "full": 3, "evidence": "材料三"},
+    ]}, ensure_ascii=False) + "\n```")
+    points = essay_rubric.parse_rubric_json(raw, 15)
+    assert points is not None and len(points) == 3
+    assert [p["name"] for p in points] == ["成本上升", "技术标准", "隐私保护"]
+    assert abs(sum(p["full"] for p in points) - 15) < 1e-6
+    assert essay_rubric.parse_rubric_json('{"points": []}', 15) is None
+    assert essay_rubric.parse_rubric_json("不是 JSON", 15) is None
+
+
+def test_render_rubric_reference_and_cache_key():
+    points = [
+        {"name": "成本上升", "full": 7.5, "evidence": "材料一"},
+        {"name": "技术标准", "full": 7.5, "evidence": ""},
+    ]
+    ref = essay_rubric.render_rubric_reference(points)
+    assert "1. 成本上升 —— 7.5分（材料依据：材料一）" in ref
+    assert "2. 技术标准 —— 7.5分" in ref
+    k1 = essay_rubric.rubric_cache_key("sl_guina", 15, "题", "材料A")
+    k2 = essay_rubric.rubric_cache_key("sl_guina", 15, "题", "材料B")
+    assert k1.startswith("essay_rubric:") and k1 != k2
+
+
+def test_grade_endpoint_caches_fixed_rubric(client, monkeypatch):
+    from app import ai
+
+    rubric_json = json.dumps({"points": [
+        {"name": "成本上升", "full": 7, "evidence": "材料一"},
+        {"name": "技术标准", "full": 7, "evidence": "材料二"},
+        {"name": "隐私保护", "full": 6, "evidence": "材料三"},
+    ]}, ensure_ascii=False)
+    calls: list[list[dict]] = []
+
+    async def fake(messages, temperature=0.2):
+        calls.append(messages)
+        if "拟定固定评分要点" in messages[0]["content"] or "拟定固定评分要点" in messages[1]["content"]:
+            yield "delta", rubric_json
+        else:
+            yield "delta", json.dumps(SAMPLE, ensure_ascii=False)
+
+    monkeypatch.setattr(ai, "stream_chat_with_temp", fake)
+    payload = {
+        "category": "zy_wenxian", "question": "写摘要",
+        "material": "材料一 材料二 材料三", "answer": "我的作答",
+        "total_score": 20}
+    r1 = client.post("/api/essay/grade", json=payload)
+    assert r1.status_code == 200 and '"rubric_cached": true' in r1.text
+    assert len(calls) == 2                      # 生成要点 + 批改
+    r2 = client.post("/api/essay/grade", json=payload)
+    assert r2.status_code == 200 and '"rubric_cached": true' in r2.text
+    assert len(calls) == 3                      # 第二次直接复用缓存要点
+    grade_user = calls[-1][1]["content"]
+    assert "子项级采分点" in grade_user and "成本上升" in grade_user and "隐私保护" in grade_user
+    key = essay_rubric.rubric_cache_key(
+        "zy_wenxian", 20, "写摘要", "材料一 材料二 材料三")
+    assert "成本上升" in db.get_essay_rubric(key)
+
+
 # ---------------- L3：失分点进复习队列 ----------------
 
 def test_record_weak_points_dedupes_and_marks_repeat(temp_db):
