@@ -72,6 +72,185 @@ function homeCtaHtml(action, cardClass) {
   </section>`;
 }
 
+/* ---------- EXAM-P0 备考目标条与选择器（桌面 / 移动共用） ---------- */
+const ExamTarget = {
+  _targets(catalog) {
+    const map = {};
+    ((catalog && catalog.targets) || []).forEach(t => { map[t.id] = t; });
+    return map;
+  },
+  _paper(t, pid) {
+    if (!t) return null;
+    return (t.papers || []).find(p => p.id === pid)
+      || (t.papers || []).find(p => p.id === t.default_paper)
+      || (t.papers || [])[0] || null;
+  },
+  label(catalog, current, tid) {
+    const map = this._targets(catalog);
+    const cur = current || {};
+    const t = map[tid || cur.primary];
+    if (!t) return "";
+    const p = this._paper(t, ((cur.papers || {})[tid || cur.primary]));
+    return p ? `${t.name} · ${p.short}` : t.name;
+  },
+  notes(catalog, current) {
+    const map = this._targets(catalog);
+    const cur = current || {};
+    const ids = [cur.primary, cur.secondary].filter(Boolean);
+    const out = [];
+    ids.forEach(id => {
+      const t = map[id];
+      if (t && t.unverified_note) out.push(`${t.name}：${t.unverified_note}`);
+    });
+    return out;
+  },
+  barHtml(catalog, current, opts = {}) {
+    const cur = current || {};
+    const primary = this.label(catalog, cur, cur.primary);
+    const secondary = cur.secondary ? this.label(catalog, cur, cur.secondary) : "";
+    const notes = this.notes(catalog, cur);
+    const noteHtml = notes.length
+      ? `<div class="target-note" id="targetNote">${esc(notes[0])}</div>` : "";
+    if (opts.mobile) {
+      return `<div class="target-line" id="targetBar">
+        <span class="target-line-tx">主攻 <b>${esc(primary)}</b>${secondary ? ` · 同时 ${esc(secondary)}` : ""}</span>
+        <button type="button" class="target-switch" id="targetSwitch" aria-haspopup="dialog">切换</button>
+      </div>${noteHtml}`;
+    }
+    return `<div class="target-bar" id="targetBar">
+      <button type="button" class="target-main" id="targetSwitch" aria-haspopup="dialog" title="切换备考目标">
+        <span class="target-k">主攻</span><b>${esc(primary)}</b><span class="target-caret" aria-hidden="true">▾</span>
+      </button>
+      ${secondary ? `<span class="target-secondary">同时准备：<b>${esc(secondary)}</b></span>` : ""}
+    </div>${noteHtml}`;
+  },
+  bindBar(catalog, current, onSaved) {
+    const btn = document.getElementById("targetSwitch");
+    if (!btn) return;
+    btn.onclick = () => this.openPicker(catalog, current, onSaved);
+  },
+  openPicker(catalog, current, onSaved) {
+    const cat = catalog || { targets: [] };
+    const map = this._targets(cat);
+    const cur = current || {};
+    const old = document.getElementById("targetModal");
+    if (old) old.remove();
+    const wrap = document.createElement("div");
+    wrap.className = "target-modal";
+    wrap.id = "targetModal";
+    wrap.setAttribute("role", "dialog");
+    wrap.setAttribute("aria-modal", "true");
+    wrap.setAttribute("aria-labelledby", "targetModalTitle");
+    const targetOpts = (cat.targets || []).map(t =>
+      `<option value="${esc(t.id)}">${esc(t.name)}（${esc(t.full_name || t.name)}）</option>`).join("");
+    wrap.innerHTML = `<div class="target-modal-card">
+      <div class="target-modal-head">
+        <h3 id="targetModalTitle">选择备考目标</h3>
+        <button type="button" class="target-x" id="tgClose" aria-label="关闭">×</button>
+      </div>
+      <div class="target-field">
+        <label for="tgPrimary">准备哪场考试（主攻）</label>
+        <select id="tgPrimary" class="m-input">${targetOpts}</select>
+        <div class="target-hint" id="tgPrimaryNote"></div>
+      </div>
+      <div class="target-field">
+        <label for="tgPaper">岗位对应哪类卷</label>
+        <select id="tgPaper" class="m-input"></select>
+      </div>
+      <div class="target-field">
+        <label for="tgSecondary">同时准备（可选，双考）</label>
+        <select id="tgSecondary" class="m-input">
+          <option value="">不设第二目标</option>
+          ${(cat.targets || []).map(t => `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="target-field" id="tgSecWrap" hidden>
+        <label for="tgSecondaryPaper">第二目标卷别</label>
+        <select id="tgSecondaryPaper" class="m-input"></select>
+      </div>
+      <div class="target-field">
+        <label for="tgYear">目标年度（可稍后填写）</label>
+        <input id="tgYear" class="m-input" inputmode="numeric" autocomplete="off"
+          placeholder="如 2027；留空表示待公布" value="${esc(((cur.years || {})[cur.primary]) || "")}"/>
+        <div class="target-hint">新年度未核定字段显示「待公布 / 待核对」；历史卷仍可练并保留年度标签。</div>
+      </div>
+      <div class="target-hint" id="tgNote"></div>
+      <div class="target-actions">
+        <button type="button" class="btn" id="tgCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="tgSave">保存目标</button>
+      </div>
+    </div>`;
+    document.body.appendChild(wrap);
+    const $ = id => wrap.querySelector(id);
+    const primarySel = $("#tgPrimary"), paperSel = $("#tgPaper");
+    const secSel = $("#tgSecondary"), secPaperSel = $("#tgSecondaryPaper");
+    const secWrap = $("#tgSecWrap"), yearInput = $("#tgYear"), note = $("#tgNote");
+
+    const fillPapers = (sel, tid, preferred) => {
+      const t = map[tid];
+      const papers = (t && t.papers) || [];
+      sel.innerHTML = papers.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+      const pick = papers.some(p => p.id === preferred) ? preferred
+        : (t && t.default_paper) || (papers[0] && papers[0].id) || "";
+      if (pick) sel.value = pick;
+    };
+    const syncPrimary = () => {
+      const tid = primarySel.value;
+      fillPapers(paperSel, tid, ((cur.papers || {})[tid]));
+      const t = map[tid];
+      $("#tgPrimaryNote").textContent = t
+        ? [t.note, t.rule_source ? `规则来源：${t.rule_source}` : "",
+           t.unverified_note || ""].filter(Boolean).join(" · ")
+        : "";
+      // 第二目标不能与主攻相同
+      [...secSel.options].forEach(o => {
+        if (o.value) o.disabled = o.value === tid;
+      });
+      if (secSel.value === tid) secSel.value = "";
+      syncSecondary();
+      if (tid !== (cur.primary || "")) yearInput.value = (t && t.rule_year) || "";
+    };
+    const syncSecondary = () => {
+      const sid = secSel.value;
+      secWrap.hidden = !sid;
+      if (sid) fillPapers(secPaperSel, sid, ((cur.papers || {})[sid]));
+    };
+    const close = () => { wrap.remove(); document.removeEventListener("keydown", onKey); };
+    const onKey = e => { if (e.key === "Escape") close(); };
+    document.addEventListener("keydown", onKey);
+    wrap.addEventListener("click", e => { if (e.target === wrap) close(); });
+    $("#tgClose").onclick = close;
+    $("#tgCancel").onclick = close;
+    primarySel.onchange = syncPrimary;
+    secSel.onchange = syncSecondary;
+    primarySel.value = cur.primary || (cat.targets && cat.targets[0] && cat.targets[0].id) || "shiye_c";
+    secSel.value = cur.secondary || "";
+    syncPrimary();
+    $("#tgSave").onclick = async () => {
+      const primary = primarySel.value;
+      const secondary = secSel.value && secSel.value !== primary ? secSel.value : "";
+      const papers = { [primary]: paperSel.value };
+      const years = { [primary]: (yearInput.value || "").trim() };
+      if (secondary) {
+        papers[secondary] = secPaperSel.value;
+        years[secondary] = (map[secondary] && map[secondary].rule_year) || "";
+      }
+      const payload = { primary, secondary, papers, years };
+      const saveBtn = $("#tgSave");
+      saveBtn.disabled = true; saveBtn.textContent = "保存中…";
+      try {
+        await api("/api/settings", { exam_targets: payload });
+        close();
+        if (typeof onSaved === "function") onSaved(payload);
+      } catch (e) {
+        note.textContent = "保存失败：" + ((e && e.message) || "请稍后重试");
+        saveBtn.disabled = false; saveBtn.textContent = "保存目标";
+      }
+    };
+    setTimeout(() => { try { primarySel.focus(); } catch (e) {} }, 40);
+  },
+};
+
 /* N5 夜间模式 · 网页端（app.js / m.js 逐字节一致）。
    偏好 Pref('theme') ∈ 'auto' | 'light' | 'dark'，结果落到 <html data-theme="light|dark">。
    'auto' 跟随系统 matchMedia('(prefers-color-scheme: dark)')，系统切换即时生效。

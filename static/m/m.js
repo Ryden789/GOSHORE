@@ -1509,9 +1509,16 @@ function maybeOnboard() {
 }
 
 async function renderLearningSummary() {
-  const [s, pl, drafts, cfg] = await Promise.all([
+  const [s, pl, drafts, cfg, tgt] = await Promise.all([
     api("/api/stats"), api("/api/study-plan"), DraftPaper.list(),
-    api("/api/settings").catch(() => null)]);   // UX-02：读 AI 配置状态；失败不影响首页
+    api("/api/settings").catch(() => null),   // UX-02：读 AI 配置状态；失败不影响首页
+    api("/api/exam-targets").catch(() => null)]);   // EXAM-P0：当前备考目标
+  const targetCatalog = tgt && tgt.catalog;
+  const targetCurrent = tgt && tgt.current;
+  window.__mExamTargets = { catalog: targetCatalog, current: targetCurrent };
+  const targetHtml = targetCatalog
+    ? `<div id="mHomeTarget">${ExamTarget.barHtml(targetCatalog, targetCurrent, { mobile: true })}</div>`
+    : "";
   const todayGraded = s.today_graded ?? s.today_answers;
   const rate = todayGraded ? Math.round(s.today_correct / todayGraded * 100) : 0;
   const totalGraded = s.answers_graded ?? s.answers_total;
@@ -1530,6 +1537,7 @@ async function renderLearningSummary() {
     pl && pl.summary ? pl.summary.total : 0);
   const focusMin = Math.round((s.today_focus || 0) / 60);
   view.innerHTML = `
+    ${targetHtml}
     ${homeCtaHtml(primaryAction, "card")}
     ${setupCard(s, cfg)}
     ${countdownBanner(s.exam_date, s.days_left)}
@@ -1846,16 +1854,28 @@ const FORMULA_TYPES = [
 ];
 
 async function renderPractice(auto = "") {
-  const [facets, stats, drafts] = await Promise.all([
+  const [facets, stats, drafts, tgt] = await Promise.all([
     api("/api/facets"),
     api("/api/stats").catch(() => ({})),
-    DraftPaper.list()
+    DraftPaper.list(),
+    api("/api/exam-targets").catch(() => null)
   ]);
+  const targetCatalog = tgt && tgt.catalog;
+  const targetCurrent = tgt && tgt.current;
+  window.__mExamTargets = { catalog: targetCatalog, current: targetCurrent };
+  const curT = targetCurrent || {};
+  const targetScope = (curT.primary === "guokao" || curT.primary === "neimenggu")
+    ? curT.primary : "";
+  const targetPaper = targetScope ? (((curT.papers || {})[targetScope]) || "") : "";
+  const targetBarHtml = targetCatalog
+    ? `<div id="mPracticeTarget">${ExamTarget.barHtml(targetCatalog, targetCurrent, { mobile: true })}</div>`
+    : "";
   const rateMap = {};
   (stats.module_stats || []).forEach(m => { rateMap[m.module] = m; });
   const heatCls = r => r < 40 ? "heat-r" : r < 70 ? "heat-y" : "heat-g";
   const mods = (facets.modules || []).filter(m => m && m !== "未分类");
   view.innerHTML = `
+    ${targetBarHtml}
     ${draftCardHtml(drafts)}
     <div class="card">
       <h3>随机组卷</h3>
@@ -1899,12 +1919,23 @@ async function renderPractice(auto = "") {
       <div id="pMsg" class="practice-quick-msg" role="status" aria-live="polite"></div>
       <div style="margin-top:14px"><button class="btn btn-primary btn-block" id="pGo">开始组卷</button></div>
     </div>
-    <div class="card">
+    <div class="card" id="examCard">
       <h3>真题套卷</h3>
-      <p class="muted" style="margin:0 0 10px;font-size:calc(12px * var(--fs))">按当年卷面顺序整卷练习，自动计时</p>
+      <p class="muted" style="margin:0 0 10px;font-size:calc(12px * var(--fs))">按当年卷面顺序整卷练习，自动计时；支持目标 / 年度 / 卷别 / 科目筛选</p>
+      <div id="mCatFilters" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+        <select id="mCatTarget" class="m-input" style="flex:1 1 31%;min-width:92px"></select>
+        <select id="mCatYear" class="m-input" style="flex:1 1 28%;min-width:84px"></select>
+        <select id="mCatPaper" class="m-input" style="flex:1 1 36%;min-width:100px"></select>
+        <select id="mCatSubject" class="m-input" style="flex:1 1 28%;min-width:84px">
+          <option value="">全部科目</option><option value="行测">行测</option><option value="申论">申论</option>
+        </select>
+        <button class="btn btn-sm" id="mCatClear" type="button">清除筛选</button>
+      </div>
       <input type="search" id="examQuery" class="m-input" autocomplete="off"
-             placeholder="搜卷名 / 年份 / 省份" style="width:100%;margin-bottom:8px">
-      <select id="examSel" class="exam-sel" style="width:100%;margin-bottom:10px"><option value="">加载中…</option></select>
+             placeholder="搜卷名 / 年份 / 区考 / 省考，如「2026 区考」" style="width:100%;margin-bottom:8px">
+      <select id="examSel" class="exam-sel" style="width:100%;margin-bottom:8px"><option value="">加载中…</option></select>
+      <div id="examMeta" class="muted" style="font-size:calc(12px * var(--fs));margin-bottom:6px"></div>
+      <div id="examMsg" class="muted" role="status" aria-live="polite" style="font-size:calc(12px * var(--fs));margin-bottom:8px"></div>
       <button class="btn btn-primary btn-block" id="examGo" disabled>开始整卷</button>
     </div>
     <div class="card">
@@ -1941,6 +1972,10 @@ async function renderPractice(auto = "") {
       <div style="margin-top:14px"><button class="btn btn-primary btn-block" id="fGo">开始列式（5题）</button></div>
     </div>`;
 
+  if (targetCatalog) {
+    ExamTarget.bindBar(targetCatalog, targetCurrent,
+      () => { if (typeof route === "function") route(); else renderPractice(); });
+  }
   let mod = "", n = 10, ftype = "", pmode = "adaptive";
   $$("#pModes .chip").forEach(c => c.onclick = () => {
     $$("#pModes .chip").forEach(x => x.classList.remove("on"));
@@ -1980,9 +2015,14 @@ async function renderPractice(auto = "") {
       const path = pmode === "adaptive" ? "/api/paper/adaptive"
         : pmode === "sequential" ? "/api/paper/sequential" : "/api/paper";
       const kaodian = (($("#pKaodian") || {}).value || "").trim();
-      const r = await api(path, { module: mod, kaodian, n });
+      const r = await api(path, {
+        module: mod, kaodian, n,
+        target: targetScope, paper: targetPaper,
+      });
       if (!r.ids.length) {
-        if (msg) msg.textContent = "该范围暂无真题，请调整模块、考点或题量后再试";
+        if (msg) msg.textContent = targetScope
+          ? "当前目标范围暂无可用真题：可切换目标、换模块或考点，或使用「拓展联考」做自定义训练（规则待核对）"
+          : "该范围暂无真题，请调整模块、考点或题量后再试";
         return toast("该范围暂无真题");
       }
       // 题库凑不满时后端会从「同考点大类 → 同模块 → 全库」补真题（不 AI 生成）
@@ -2002,27 +2042,134 @@ async function renderPractice(auto = "") {
     }
   };
 
-  // 真题套卷下拉（带搜索：500 多套卷靠 select 翻不动）
-  api("/api/exams").then(r => {
+  // 真题套卷目录：目标 / 年度 / 卷别 / 科目 / 关键词筛选（服务端截断前过滤，保留上次选择）
+  const FILTER_KEY = "goshore_exam_filter";
+  const catTargets = (targetCatalog && targetCatalog.filter_targets) || [
+    { id: "guokao", name: "国考" }, { id: "neimenggu", name: "内蒙古" },
+    { id: "other", name: "拓展联考" }];
+  const catTargetMap = Object.fromEntries(((targetCatalog && targetCatalog.targets) || []).map(t => [t.id, t]));
+  const primaryTarget = curT.primary || "shiye_c";
+  const defaultCatTarget = primaryTarget === "guokao" ? "guokao"
+    : primaryTarget === "neimenggu" ? "neimenggu" : "other";
+  let examItems = [], examItemMap = {};
+  let examFilter = { target: defaultCatTarget, year: "", paper: "", subject: "", q: "" };
+  try {
+    const saved = JSON.parse(localStorage.getItem(FILTER_KEY) || "null");
+    if (saved && typeof saved === "object") examFilter = { ...examFilter, ...saved };
+  } catch (e) {}
+  const mCatTarget = $("#mCatTarget"), mCatYear = $("#mCatYear"),
+    mCatPaper = $("#mCatPaper"), mCatSubject = $("#mCatSubject");
+  const fillPaperFilter = () => {
+    const t = catTargetMap[mCatTarget.value] || null;
+    const papers = t ? (t.papers || []) : [];
+    const keep = examFilter.paper || "";
+    mCatPaper.innerHTML = `<option value="">全部卷别</option>` + papers.map(p =>
+      `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+    mCatPaper.value = papers.some(p => p.id === keep) ? keep : "";
+    examFilter.paper = mCatPaper.value;
+  };
+  mCatTarget.innerHTML = `<option value="">全部目标</option>` + catTargets.map(t =>
+    `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
+  mCatTarget.value = catTargets.some(t => t.id === examFilter.target) ? examFilter.target : defaultCatTarget;
+  examFilter.target = mCatTarget.value;
+  const years = (facets.years || []).slice().sort().reverse();
+  mCatYear.innerHTML = `<option value="">全部年度</option>` + years.map(y =>
+    `<option value="${esc(y)}">${esc(y)} 年</option>`).join("");
+  if (examFilter.year && years.includes(examFilter.year)) mCatYear.value = examFilter.year;
+  else { examFilter.year = ""; mCatYear.value = ""; }
+  mCatSubject.value = ["行测", "申论"].includes(examFilter.subject) ? examFilter.subject : "";
+  examFilter.subject = mCatSubject.value;
+  fillPaperFilter();
+
+  const saveExamFilter = () => {
+    try { localStorage.setItem(FILTER_KEY, JSON.stringify(examFilter)); } catch (e) {}
+  };
+  const updateExamMeta = () => {
+    const sel = $("#examSel"), meta = $("#examMeta");
+    if (!meta) return;
+    const it = examItemMap[sel.value];
+    if (!it) { meta.textContent = ""; return; }
+    const bits = [
+      it.year ? `${it.year} 年` : "年度未标注",
+      it.target_name + (it.paper_name ? ` · ${it.paper_name}` : ""),
+      it.subject, it.status,
+      `已收录 ${it.c} 题${it.expected ? ` / 规则 ${it.expected} 题` : ""}`,
+      `规则来源：${it.rule_source || "待核对"}`,
+    ];
+    meta.textContent = bits.join(" · ") + (it.note ? ` · ${it.note}` : "");
+  };
+  const renderExamOptions = () => {
     const sel = $("#examSel");
     if (!sel) return;
-    if (!r.items.length) { sel.innerHTML = `<option value="">题库中暂无成套试卷</option>`; return; }
-    const search = $("#examQuery");
-    const ALIAS = { 国考: "国家公务员", 省考: "省公务员", 事业编: "事业单位" };
-    const render = () => {
-      const words = ((search && search.value) || "").trim().toLowerCase().split(/\s+/)
-        .filter(Boolean).map(w => ALIAS[w] || w);
-      const hit = r.items.filter(e => words.every(w => e.exam.toLowerCase().includes(w)));
-      sel.innerHTML = hit.length
-        ? hit.map(e =>
-            `<option value="${esc(e.exam)}">${e.is_ai ? "【AI模拟】" : ""}${esc(e.exam)}（${e.c} 题）</option>`
-          ).join("")
-        : `<option value="">没有匹配的卷名</option>`;
-    };
-    if (search) search.oninput = render;
-    render();
+    if (!examItems.length) {
+      sel.innerHTML = `<option value="">没有符合条件的试卷</option>`;
+      const go = $("#examGo"); if (go) go.disabled = true;
+      const meta = $("#examMeta");
+      if (meta) meta.textContent = "当前筛选下暂无成套真题；可清除筛选、切换目标，或使用上方自定义组卷（规则待核对）。";
+      return;
+    }
+    sel.innerHTML = examItems.map(e => {
+      const bits = [`${e.c} 题`];
+      if (e.year) bits.push(e.year);
+      if (e.paper_short) bits.push(e.paper_short);
+      bits.push(e.status);
+      return `<option value="${esc(e.exam)}">${e.is_ai ? "【AI模拟】" : ""}${esc(e.exam)}（${esc(bits.join(" · "))}）</option>`;
+    }).join("");
     const go = $("#examGo"); if (go) go.disabled = false;
-  }).catch(() => {});
+    updateExamMeta();
+  };
+  let examLoadSeq = 0;
+  const loadExams = async () => {
+    const seq = ++examLoadSeq;
+    const msg = $("#examMsg");
+    if (msg) msg.textContent = "正在核查卷目…";
+    const params = new URLSearchParams();
+    Object.entries(examFilter).forEach(([k, v]) => { if (v) params.set(k, v); });
+    params.set("limit", "600");
+    try {
+      const r = await api("/api/exams?" + params.toString());
+      if (seq !== examLoadSeq || !$("#examSel")) return;
+      examItems = r.items || [];
+      examItemMap = Object.fromEntries(examItems.map(e => [e.exam, e]));
+      renderExamOptions();
+      if (msg) {
+        const tName = mCatTarget.value ? (mCatTarget.options[mCatTarget.selectedIndex]?.text || "") : "全部目标";
+        msg.textContent = `筛选后共 ${r.total} 套（显示 ${examItems.length} 套）· ${tName}` +
+          (examFilter.year ? ` · ${examFilter.year} 年` : "") +
+          (examFilter.paper ? ` · ${mCatPaper.options[mCatPaper.selectedIndex]?.text || ""}` : "") +
+          (examFilter.subject ? ` · ${examFilter.subject}` : "") +
+          (examFilter.q ? ` · 搜索「${examFilter.q}」` : "");
+      }
+    } catch (e) {
+      if (seq !== examLoadSeq || !$("#examSel")) return;
+      examItems = []; examItemMap = {};
+      renderExamOptions();
+      if (msg) msg.textContent = "卷目加载失败，请稍后重试";
+    }
+  };
+  mCatTarget.onchange = () => { examFilter.target = mCatTarget.value; fillPaperFilter(); saveExamFilter(); loadExams(); };
+  mCatYear.onchange = () => { examFilter.year = mCatYear.value; saveExamFilter(); loadExams(); };
+  mCatPaper.onchange = () => { examFilter.paper = mCatPaper.value; saveExamFilter(); loadExams(); };
+  mCatSubject.onchange = () => { examFilter.subject = mCatSubject.value; saveExamFilter(); loadExams(); };
+  let examQTimer = null;
+  const searchInput = $("#examQuery");
+  if (searchInput) {
+    searchInput.value = examFilter.q || "";
+    searchInput.oninput = () => {
+      examFilter.q = searchInput.value.trim();
+      saveExamFilter();
+      clearTimeout(examQTimer);
+      examQTimer = setTimeout(loadExams, 220);
+    };
+  }
+  $("#mCatClear").onclick = () => {
+    examFilter = { target: "", year: "", paper: "", subject: "", q: "" };
+    mCatTarget.value = ""; mCatYear.value = ""; mCatSubject.value = "";
+    if (searchInput) searchInput.value = "";
+    fillPaperFilter(); saveExamFilter(); loadExams();
+  };
+  $("#examSel").onchange = updateExamMeta;
+  loadExams();
   $("#examGo").onclick = async () => {
     const exam = $("#examSel").value;
     if (!exam) return;
@@ -2031,7 +2178,12 @@ async function renderPractice(auto = "") {
     try {
       const r = await api("/api/exam-paper", { exam });
       if (!r.ids.length) return toast("该套卷没有可用题目");
-      runPaper(r.ids, { title: r.name, minutes: r.minutes, examMode: true });
+      const metaBits = [];
+      if (r.year) metaBits.push(`${r.year} 年`);
+      if (r.paper_name) metaBits.push(r.paper_name);
+      if (r.status) metaBits.push(r.status);
+      const title = `${r.name}${metaBits.length ? " · " + metaBits.join(" · ") : ""} · 原卷`;
+      runPaper(r.ids, { title, minutes: r.minutes, examMode: true });
     } finally {
       const b = $("#examGo"); if (b) { b.disabled = false; b.textContent = "开始整卷"; }
     }
@@ -8497,6 +8649,7 @@ async function renderHome() {
   const {s} = await renderLearningSummary();
   const take = sel => view.querySelector(sel);
   const setup = take("#setupCard"), countdown=take(".countdown"), daily=take(".daily-door:not(#bkGuide)"), backup=take("#bkGuide");
+  const targetBox = take("#mHomeTarget");
   const cta=take("#homeCta");
   const drafts=[...view.querySelectorAll(".draft-resume")];
   const rec=take("#recGo"), grid=take(".entry-grid"), goal=take(".goal-panel");
@@ -8504,7 +8657,7 @@ async function renderHome() {
   const frame=document.createElement("div"); frame.className="study-home";
   /* 手机端首页只保留一块主线：主操作 → 今日安排/热身 → 主入口 → 常用四格 → 今日目标/概况 → 折叠数据 → 次级链接。
      所有节点都从 renderLearningSummary 搬过来，绑定的事件与 id 不变。 */
-  frame.innerHTML=`<div data-slot="cta"></div>
+  frame.innerHTML=`<div data-slot="target"></div><div data-slot="cta"></div>
     <div class="study-section-head"><h2>今天先学什么</h2><a href="#/plan">学习计划 →</a></div>
     <div data-slot="countdown"></div><div data-slot="daily"></div><div data-slot="resume"></div>
     <div data-slot="rec"></div><div data-slot="grid"></div><div data-slot="goal"></div>
@@ -8515,12 +8668,17 @@ async function renderHome() {
     </section>
     <div data-slot="data"></div><div data-slot="links"></div><div data-slot="setup"></div><div data-slot="backup"></div>`;
   const put=(key,node)=>{if(node)frame.querySelector(`[data-slot="${key}"]`).append(node);};
+  put("target",targetBox);
   put("cta",cta);
   put("countdown",countdown); if(daily && daily!==backup)put("daily",daily);
   drafts.forEach(d=>put("resume",d));
   put("rec",rec); put("grid",grid); put("goal",goal);
   put("data",data); put("links",links); put("setup",setup); put("backup",backup);
   view.replaceChildren(frame);
+  if (targetBox && window.__mExamTargets && window.__mExamTargets.catalog) {
+    ExamTarget.bindBar(window.__mExamTargets.catalog, window.__mExamTargets.current,
+      () => { if (typeof route === "function") route(); else renderHome(); });
+  }
 }
 
 function renderMobileCenter(kind) {
@@ -8578,10 +8736,11 @@ async function renderTrainingCenter(tab){
   const nodes=[...view.children];
   const frame=document.createElement("div");
   frame.innerHTML=`${StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。",true)}${StudyLayout.tabs(tab,true)}
+    <div data-slot="target"></div>
     <div data-slot="draft"></div>
     <section class="card practice-quick" id="quickPractice">
       <h2>快速练习</h2>
-      <p class="study-muted">智能 · 全部模块 · 10 题 · 不限时</p>
+      <p class="study-muted" id="quickDesc">智能 · 全部模块 · 10 题 · 不限时</p>
       <div class="practice-quick-btns">
         <button class="btn btn-primary" id="quickGo" type="button">快速练习</button>
         <button class="btn" id="examQuickGo" type="button">真题套卷</button>
@@ -8590,14 +8749,25 @@ async function renderTrainingCenter(tab){
     </section>
     <h2 class="sec">专项训练</h2>${StudyLayout.cards("xingce",true,["paper"])}
     <details class="study-fold" id="customPaperFold"><summary>自定义组卷</summary><div data-slot="free"></div></details>
+    <details class="study-fold" id="tplFold"><summary>真实配比模考（模板组卷）</summary><div id="mTplBox" class="card"></div></details>
     <details class="study-fold" id="examFold"><summary>真题套卷选择与搜索</summary><div data-slot="exam"></div></details>
     <details class="study-fold"><summary>考点正确率热力墙</summary><div data-slot="heat"></div></details>
     <details class="study-fold"><summary>判断考点与列式题型</summary><div data-slot="topics"></div></details>`;
   for(const node of nodes){
-    const slot=node.classList.contains("draft-resume")?"draft":node.querySelector("#pGo")?"free":node.querySelector("#examGo")?"exam":node.querySelector(".heat-row")?"heat":"topics";
+    const slot=node.id==="mPracticeTarget"?"target":node.classList.contains("draft-resume")?"draft":node.querySelector("#pGo")?"free":node.querySelector("#examGo")?"exam":node.querySelector(".heat-row")?"heat":"topics";
     frame.querySelector(`[data-slot="${slot}"]`).append(node);
   }
   view.replaceChildren(frame);
+  const tgt = window.__mExamTargets || {};
+  const targetCatalog = tgt.catalog, targetCurrent = tgt.current || {};
+  const primaryTarget = targetCurrent.primary || "shiye_c";
+  const targetScope = (primaryTarget === "guokao" || primaryTarget === "neimenggu")
+    ? primaryTarget : "";
+  const targetPaper = targetScope ? (((targetCurrent.papers || {})[targetScope]) || "") : "";
+  const quickDesc = $("#quickDesc");
+  if (quickDesc && targetCatalog) {
+    quickDesc.textContent = `智能 · 全部模块 · 10 题 · 不限时 · 当前目标 ${ExamTarget.label(targetCatalog, targetCurrent, primaryTarget)}`;
+  }
   let quickBusy=false;
   const qbtn=$("#quickGo"),qmsg=$("#quickMsg");
   if(qbtn)qbtn.onclick=async()=>{
@@ -8607,13 +8777,17 @@ async function renderTrainingCenter(tab){
     qbtn.disabled=true;qbtn.textContent="组卷中…";
     if(qmsg)qmsg.textContent="";
     try{
-      const r=await api("/api/paper/adaptive",{module:"",kaodian:"",n:10});
+      const r=await api("/api/paper/adaptive",{
+        module:"",kaodian:"",n:10,target:targetScope,paper:targetPaper,
+      });
       if(!r.ids.length){
-        if(qmsg)qmsg.textContent="题库暂无可用真题，请到自定义组卷调整模块或题量";
+        if(qmsg)qmsg.textContent=targetScope
+          ? "当前目标范围暂无可用真题：可切换目标、使用「拓展联考」或到自定义组卷调整模块"
+          : "题库暂无可用真题，请到自定义组卷调整模块或题量";
         toast("题库暂无可用真题");
         return;
       }
-      runPaper(r.ids,{title:"快速练习 · 智能 10 题"});
+      runPaper(r.ids,{title:`快速练习 · 智能 10 题${targetScope ? " · " + ExamTarget.label(targetCatalog, targetCurrent, primaryTarget) : ""}`});
     }catch(e){
       if(qmsg)qmsg.textContent="组卷失败，请重试";
       toast("组卷失败："+e.message);
@@ -8629,4 +8803,67 @@ async function renderTrainingCenter(tab){
     const q=$("#examQuery");
     if(q){try{q.focus({preventScroll:true});}catch(e){q.focus();}}
   };
+
+  // EXAM-P0 移动端模板入口：按当前目标展示各卷别配比按钮，结果与缺口写入 mTplMsg
+  const tplBox = $("#mTplBox");
+  if (tplBox && targetCatalog) {
+    const tplTemplates = targetCatalog.templates || [];
+    const tmap = Object.fromEntries((targetCatalog.targets || []).map(t => [t.id, t]));
+    const ids = [];
+    if (targetCurrent.primary) ids.push(targetCurrent.primary);
+    if (targetCurrent.secondary && !ids.includes(targetCurrent.secondary)) ids.push(targetCurrent.secondary);
+    if (!ids.length) ids.push("shiye_c");
+    const btns = [];
+    ids.forEach(tid => {
+      const t = tmap[tid]; if (!t) return;
+      (t.papers || []).forEach(p => {
+        const tpls = tplTemplates.filter(x => x.target === tid && x.paper === p.id)
+          .sort((a, b) => String(b.year).localeCompare(String(a.year)));
+        const tpl = tpls[0];
+        if (!tpl) {
+          btns.push(`<button class="btn btn-block tpl-btn" type="button" data-target="${esc(tid)}" data-paper="${esc(p.id)}" data-year="" data-empty="1" style="margin-bottom:8px">${esc(t.name)} · ${esc(p.short)}（规则待核对）</button>`);
+        } else {
+          const ty = ((targetCurrent.years || {})[tid]) || t.rule_year || tpl.year;
+          btns.push(`<button class="btn btn-block tpl-btn" type="button" data-target="${esc(tid)}" data-paper="${esc(p.id)}" data-year="${esc(ty)}" style="margin-bottom:8px">${esc(t.name)} · ${esc(p.short)} · ${tpl.total}题/${tpl.minutes}分钟</button>`);
+        }
+      });
+    });
+    tplBox.innerHTML = `${btns.join("")}<div id="mTplMsg" class="muted" role="status" aria-live="polite" style="font-size:calc(12px * var(--fs));line-height:1.65"></div>`;
+    tplBox.querySelectorAll(".tpl-btn").forEach(b => b.onclick = async () => {
+      const msg = $("#mTplMsg");
+      if (b.dataset.empty) {
+        if (msg) msg.textContent = "该目标暂无匹配的配比规则（规则待核对），请使用自定义组卷。";
+        return;
+      }
+      b.disabled = true;
+      try {
+        const res = await api("/api/exam-template", {
+          target: b.dataset.target, paper: b.dataset.paper,
+          year: b.dataset.year || "",
+        });
+        const bits = [];
+        if (res.source_label) bits.push(`来源：${res.source_label}`);
+        if (res.target_year) bits.push(`目标年度 ${res.target_year}`);
+        if (res.year && res.target_year && res.year !== res.target_year) bits.push(`按 ${res.year} 年配比`);
+        if (res.verified === false && res.note) bits.push(res.note);
+        if (res.lack && res.lack.length) bits.push(`缺口：${res.lack.join("、")}`);
+        if (!res.ok) {
+          if (msg) msg.textContent = `${res.error || "模板生成失败"}${bits.length ? " · " + bits.join(" · ") : ""}`;
+          toast("当前目标 / 年度暂无可组卷题目");
+          return;
+        }
+        if (!res.ids || !res.ids.length) {
+          if (msg) msg.textContent = res.error || "题库中可用真题不足，无法组卷";
+          return;
+        }
+        if (res.lack && res.lack.length) bits.push(`已等比缩减为 ${res.ids.length} 题 / ${res.minutes} 分钟`);
+        if (msg) msg.textContent = `${res.name}：${bits.join(" · ")}`;
+        runPaper(res.ids, { title: `${res.name} · 模拟组卷`, minutes: res.minutes, examMode: true });
+      } catch (e) {
+        if (msg) msg.textContent = "模板生成失败：" + ((e && e.message) || "请稍后重试");
+      } finally {
+        b.disabled = false;
+      }
+    });
+  }
 }

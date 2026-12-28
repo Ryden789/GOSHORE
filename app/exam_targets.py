@@ -1,0 +1,637 @@
+"""国考 / 内蒙古区考双目标目录、版本化模板与卷名归类。
+
+纯逻辑模块（不连数据库、不读写设置文件），供桌面 `app/main.py` 与安卓独立版
+`goshor_server.py` 共用，确保两端使用同一套目标解析、候选过滤与卷别判断。
+"""
+from __future__ import annotations
+
+import re
+
+POLITICAL_THEORY = "政治理论"
+COMMON_SENSE = "常识判断"
+POLITICAL_SRC = "01-政治理论"
+
+# 目标稳定标识：primary / secondary 只能取这里的键。
+TARGETS: dict[str, dict] = {
+    "guokao": {
+        "id": "guokao",
+        "name": "国考",
+        "full_name": "国家公务员考试",
+        "aliases": ["国考", "国家公务员", "国考内蒙古职位"],
+        "note": "国家机关在内蒙古的职位、国考内蒙古考区仍归国考",
+        "rule_year": "2027",
+        "rule_source": "国考 2027 年度公共科目笔试大纲",
+        "subjects": {"行测": 120, "申论": 180},
+        "default_paper": "city",
+        "verified": True,
+        "unverified": ["2027 年度题量"],
+        "unverified_note": "2027 年度题量待公布，模板按 2026 年回忆卷配比练习",
+        "papers": {
+            "provincial": {
+                "id": "provincial",
+                "name": "省级以上综合管理类",
+                "short": "省级以上",
+                "aliases": ["副省级", "省级以上", "省部级"],
+                "subject": "申论",
+            },
+            "city": {
+                "id": "city",
+                "name": "市地及以下综合管理类",
+                "short": "市地级",
+                "aliases": ["地市级", "市地及以下", "市地级"],
+                "subject": "申论",
+            },
+            "enforcement": {
+                "id": "enforcement",
+                "name": "行政执法类",
+                "short": "行政执法",
+                "aliases": ["行政执法", "行政执法卷"],
+                "subject": "申论",
+            },
+        },
+    },
+    "neimenggu": {
+        "id": "neimenggu",
+        "name": "内蒙古",
+        "full_name": "内蒙古自治区公务员考试",
+        "aliases": ["内蒙古", "内蒙", "区考", "省考"],
+        "note": "自治区招录公告识别；行测共享对应年度区考题源，申论按机关层级分卷",
+        "rule_year": "2026",
+        "rule_source": "内蒙古 2026 年度普通招考简章",
+        "subjects": {"行测": 120, "申论": 180},
+        "default_paper": "county",
+        "verified": True,
+        "unverified": [],
+        "unverified_note": "",
+        "papers": {
+            "league": {
+                "id": "league",
+                "name": "盟市以上机关",
+                "short": "盟市以上",
+                "aliases": ["盟市以上", "盟市"],
+                "subject": "申论",
+            },
+            "county": {
+                "id": "county",
+                "name": "旗县以下机关",
+                "short": "旗县以下",
+                "aliases": ["旗县以下", "旗县"],
+                "subject": "申论",
+            },
+        },
+    },
+    "shiye_c": {
+        "id": "shiye_c",
+        "name": "事业单位C类",
+        "full_name": "事业单位联考 C 类（职测）",
+        "aliases": ["事业单位", "事业编", "C类", "综应C"],
+        "note": "沿用原有事业单位 C 类选择与 100 题 / 90 分钟职测模板",
+        "rule_year": "2026",
+        "rule_source": "事业单位联考 C 类职测既有规格",
+        "subjects": {"职测": 90},
+        "default_paper": "c",
+        "verified": True,
+        "unverified": [],
+        "unverified_note": "",
+        "papers": {
+            "c": {
+                "id": "c",
+                "name": "C类职测",
+                "short": "C类",
+                "aliases": ["C类", "职测"],
+                "subject": "职测",
+            },
+        },
+    },
+    "other": {
+        "id": "other",
+        "name": "拓展联考",
+        "full_name": "其他省考 / 联考 / 自定义训练",
+        "aliases": ["拓展联考", "联考", "省考", "自定义"],
+        "note": "缺少匹配规则时按自定义训练处理，规则待核对",
+        "rule_year": "",
+        "rule_source": "",
+        "subjects": {},
+        "default_paper": "general",
+        "verified": False,
+        "unverified": ["规则", "题量"],
+        "unverified_note": "规则待核对，可按自定义训练自由组卷",
+        "papers": {
+            "general": {
+                "id": "general",
+                "name": "通用训练",
+                "short": "通用",
+                "aliases": ["通用", "自定义"],
+                "subject": "",
+            },
+        },
+    },
+}
+
+TARGET_ORDER = ["guokao", "neimenggu", "shiye_c", "other"]
+# 卷目筛选只展示三类范围（事业单位/选调/模拟归入拓展联考）
+CATALOG_TARGETS = [
+    {"id": "guokao", "name": "国考"},
+    {"id": "neimenggu", "name": "内蒙古"},
+    {"id": "other", "name": "拓展联考"},
+]
+
+_VERIFIED_SOURCE = {
+    "guokao": "国考 2027 年度公共科目笔试大纲",
+    "neimenggu": "内蒙古 2026 年度普通招考简章",
+    "shiye_c": "事业单位联考 C 类职测既有规格",
+}
+
+
+def _parts(*pairs: tuple[str, int]) -> list[tuple[str, int]]:
+    return [(m, int(n)) for m, n in pairs]
+
+
+# 版本化模块配比：来源为设计文档 §3.1 的本地回忆卷抽查与既有 C 类规格。
+# 键固定为 (target, paper, year)，year 是「练习卷年度」而不是目标招录年度。
+PAPER_TEMPLATES: dict[tuple[str, str, str], dict] = {
+    ("guokao", "provincial", "2026"): {
+        "year": "2026",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 20), ("常识判断", 15), ("言语理解", 30),
+            ("数量关系", 15), ("判断推理", 35), ("资料分析", 20),
+        ),
+        "rule_source": _VERIFIED_SOURCE["guokao"],
+        "verified": True,
+        "note": "按 2026 年国考副省级（省级以上综合管理类）回忆卷配比",
+    },
+    ("guokao", "city", "2026"): {
+        "year": "2026",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 20), ("常识判断", 15), ("言语理解", 30),
+            ("数量关系", 10), ("判断推理", 35), ("资料分析", 20),
+        ),
+        "rule_source": _VERIFIED_SOURCE["guokao"],
+        "verified": True,
+        "note": "按 2026 年国考地市级（市地及以下综合管理类）回忆卷配比",
+    },
+    ("guokao", "enforcement", "2026"): {
+        "year": "2026",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 20), ("常识判断", 15), ("言语理解", 30),
+            ("数量关系", 10), ("判断推理", 35), ("资料分析", 20),
+        ),
+        "rule_source": _VERIFIED_SOURCE["guokao"],
+        "verified": True,
+        "note": "按 2026 年国考行政执法类回忆卷配比",
+    },
+    ("neimenggu", "league", "2026"): {
+        "year": "2026",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 14), ("常识判断", 14), ("言语理解", 35),
+            ("数量关系", 10), ("判断推理", 32), ("资料分析", 15),
+        ),
+        "rule_source": _VERIFIED_SOURCE["neimenggu"],
+        "verified": True,
+        "note": "按 2026 年内蒙古区考行测回忆卷配比（行测按年度共享，申论按机关层级分卷）",
+    },
+    ("neimenggu", "county", "2026"): {
+        "year": "2026",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 14), ("常识判断", 14), ("言语理解", 35),
+            ("数量关系", 10), ("判断推理", 32), ("资料分析", 15),
+        ),
+        "rule_source": _VERIFIED_SOURCE["neimenggu"],
+        "verified": True,
+        "note": "按 2026 年内蒙古区考行测回忆卷配比（行测按年度共享，申论按机关层级分卷）",
+    },
+    ("neimenggu", "league", "2025"): {
+        "year": "2025",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 15), ("常识判断", 15), ("言语理解", 35),
+            ("数量关系", 10), ("判断推理", 35), ("资料分析", 15),
+        ),
+        "rule_source": _VERIFIED_SOURCE["neimenggu"],
+        "verified": True,
+        "note": "按 2025 年内蒙古区考行测回忆卷配比",
+    },
+    ("neimenggu", "county", "2025"): {
+        "year": "2025",
+        "minutes": 120,
+        "parts": _parts(
+            ("政治理论", 15), ("常识判断", 15), ("言语理解", 35),
+            ("数量关系", 10), ("判断推理", 35), ("资料分析", 15),
+        ),
+        "rule_source": _VERIFIED_SOURCE["neimenggu"],
+        "verified": True,
+        "note": "按 2025 年内蒙古区考行测回忆卷配比",
+    },
+    ("shiye_c", "c", "2026"): {
+        "year": "2026",
+        "minutes": 90,
+        "parts": _parts(
+            ("常识判断", 20), ("言语理解", 25), ("数量关系", 15),
+            ("判断推理", 30), ("综合分析", 10),
+        ),
+        "rule_source": _VERIFIED_SOURCE["shiye_c"],
+        "verified": True,
+        "note": "事业单位 C 类职测 100 题 / 90 分钟",
+    },
+}
+
+
+def default_targets() -> dict:
+    """旧用户默认沿用事业单位 C 类选择（直到主动切换）。"""
+    return {
+        "primary": "shiye_c",
+        "secondary": "",
+        "papers": {"shiye_c": "c"},
+        "years": {"shiye_c": "2026"},
+    }
+
+
+def _valid_paper(target: str, paper) -> str:
+    papers = TARGETS[target]["papers"]
+    if isinstance(paper, str) and paper in papers:
+        return paper
+    return TARGETS[target]["default_paper"]
+
+
+def _valid_year(target: str, year) -> str:
+    if isinstance(year, str) and re.fullmatch(r"(?:19|20)\d{2}", year.strip()):
+        return year.strip()
+    if year == "":
+        return ""
+    return str(TARGETS[target].get("rule_year") or "")
+
+
+def normalize_targets(value) -> dict:
+    """把任意入参归一成稳定的 exam_targets 设置结构。
+
+    - 非法/缺失一律回落到事业单位 C 类；
+    - 只为当前 primary/secondary 保留 papers/years，避免脏键堆积；
+    - 年度允许空串（待公布），但默认填目标规则年度。
+    """
+    if not isinstance(value, dict):
+        return default_targets()
+    primary = value.get("primary")
+    if primary not in TARGETS:
+        primary = "shiye_c"
+    secondary = value.get("secondary")
+    if not isinstance(secondary, str) or secondary not in TARGETS or secondary == primary:
+        secondary = ""
+    active = [primary] + ([secondary] if secondary else [])
+    papers_in = value.get("papers") if isinstance(value.get("papers"), dict) else {}
+    years_in = value.get("years") if isinstance(value.get("years"), dict) else {}
+    papers: dict[str, str] = {}
+    years: dict[str, str] = {}
+    for t in active:
+        papers[t] = _valid_paper(t, papers_in.get(t))
+        years[t] = _valid_year(t, years_in.get(t, TARGETS[t].get("rule_year", "")))
+    return {"primary": primary, "secondary": secondary,
+            "papers": papers, "years": years}
+
+
+def target_info(target: str) -> dict | None:
+    return TARGETS.get(target or "")
+
+
+def paper_info(target: str, paper: str) -> dict | None:
+    t = TARGETS.get(target or "")
+    if not t:
+        return None
+    return t["papers"].get(paper or "")
+
+
+def target_label(target: str, paper: str = "") -> str:
+    t = TARGETS.get(target or "")
+    if not t:
+        return ""
+    p = t["papers"].get(paper or t["default_paper"])
+    return f"{t['name']} · {p['short']}" if p else t["name"]
+
+
+def template_years(target: str = "", paper: str = "") -> list[str]:
+    ys = {
+        y for (t, p, y) in PAPER_TEMPLATES
+        if (not target or t == target) and (not paper or p == paper)
+    }
+    return sorted(ys, reverse=True)
+
+
+def template_for(target: str, paper: str = "", year: str = "") -> dict:
+    """解析目标模板。
+
+    返回结构包含 target/paper/year（练习卷年度）/target_year（目标年度）/
+    parts/minutes/rule_source/verified/unverified/note。请求年度没有已核对配比时
+    回落到最近的历史回忆卷配比，并把 verified 置 False、给出待公布提示。
+    """
+    if target not in TARGETS:
+        return {"ok": False, "error": "未知考试目标"}
+    t = TARGETS[target]
+    paper = _valid_paper(target, paper)
+    target_year = _valid_year(target, year) if year is not None and year != "" \
+        else str(t.get("rule_year") or "")
+    if not target_year:
+        target_year = str(t.get("rule_year") or "")
+    exact = PAPER_TEMPLATES.get((target, paper, target_year))
+    if exact:
+        out = dict(exact)
+        out.update({
+            "ok": True, "target": target, "paper": paper,
+            "target_year": target_year,
+            "unverified": [],
+            "parts": list(exact["parts"]),
+        })
+        return out
+    # 找同一目标/卷别下最近的历史配比
+    cands = sorted(
+        (y for (t, p, y) in PAPER_TEMPLATES if t == target and p == paper),
+        reverse=True,
+    )
+    if not cands:
+        return {
+            "ok": False,
+            "error": "该目标暂无匹配的配比规则，请使用自定义训练（规则待核对）",
+            "target": target, "paper": paper, "target_year": target_year,
+            "verified": False,
+            "unverified": ["规则", "题量"],
+            "note": t.get("unverified_note") or "规则待核对",
+        }
+    use_year = cands[0]
+    base = PAPER_TEMPLATES[(target, paper, use_year)]
+    return {
+        "ok": True,
+        "target": target, "paper": paper,
+        "year": use_year,
+        "target_year": target_year,
+        "minutes": base["minutes"],
+        "parts": list(base["parts"]),
+        "rule_source": base["rule_source"],
+        "verified": False,
+        "unverified": ["题量"],
+        "note": f"{target_year} 年度题量待公布/待核对，按 {use_year} 年回忆卷配比练习",
+        "fallback_from": target_year,
+    }
+
+
+def catalog() -> dict:
+    """给前端目标选择器/筛选器使用的公开目录。"""
+    targets = []
+    for tid in TARGET_ORDER:
+        t = TARGETS[tid]
+        targets.append({
+            "id": tid,
+            "name": t["name"],
+            "full_name": t["full_name"],
+            "aliases": list(t["aliases"]),
+            "note": t["note"],
+            "rule_year": t["rule_year"],
+            "rule_source": t["rule_source"],
+            "subjects": dict(t["subjects"]),
+            "default_paper": t["default_paper"],
+            "verified": t["verified"],
+            "unverified": list(t["unverified"]),
+            "unverified_note": t["unverified_note"],
+            "papers": [
+                {"id": p["id"], "name": p["name"], "short": p["short"],
+                 "aliases": list(p["aliases"]), "subject": p["subject"]}
+                for p in t["papers"].values()
+            ],
+        })
+    templates = []
+    for (t, p, y), cfg in sorted(PAPER_TEMPLATES.items()):
+        templates.append({
+            "target": t, "paper": p, "year": y,
+            "minutes": cfg["minutes"],
+            "total": sum(n for _, n in cfg["parts"]),
+            "parts": [{"module": m, "want": n} for m, n in cfg["parts"]],
+            "verified": bool(cfg.get("verified", True)),
+        })
+    return {
+        "targets": targets,
+        "defaults": default_targets(),
+        "filter_targets": [dict(x) for x in CATALOG_TARGETS],
+        "template_years": template_years(),
+        "templates": templates,
+    }
+
+
+# ---------------- 卷名归类与筛选 ----------------
+
+_YEAR_RE = re.compile(r"((?:19|20)\d{2})\s*年")
+
+
+def _exam_year(exam: str) -> str:
+    m = _YEAR_RE.search(exam or "")
+    if m:
+        return m.group(1)
+    m = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", exam or "")
+    return m.group(1) if m else ""
+
+
+def _exam_subject(exam: str) -> str:
+    if "申论" in exam:
+        return "申论"
+    if exam.startswith("AI模拟"):
+        return "模拟"
+    return "行测"
+
+
+def _exam_target_paper(exam: str, subject: str) -> tuple[str, str]:
+    if exam.startswith("AI模拟"):
+        return "other", ""
+    # 国考优先：国家机关在内蒙古的职位、国考内蒙古考区仍归国考
+    if "国家公务员" in exam or "国考" in exam:
+        if "行政执法" in exam:
+            return "guokao", "enforcement"
+        if "副省级" in exam or "省级以上" in exam or "省部级" in exam:
+            return "guokao", "provincial"
+        if "地市级" in exam or "市地及以下" in exam or "市地级" in exam:
+            return "guokao", "city"
+        return "guokao", ""
+    if "内蒙古" in exam or "内蒙" in exam:
+        if subject == "申论":
+            if "盟市" in exam:
+                return "neimenggu", "league"
+            if "旗县" in exam:
+                return "neimenggu", "county"
+        # 行测按年度共享，不按机关层级分卷
+        return "neimenggu", ""
+    return "other", ""
+
+
+def classify_exam(exam: str, count: int | None = None) -> dict:
+    """把卷名归类为目标/卷别/年度/科目/状态/来源，供目录筛选与整卷元数据使用。"""
+    exam = str(exam or "")
+    year = _exam_year(exam)
+    is_ai = exam.startswith("AI模拟")
+    subject = _exam_subject(exam)
+    target, paper = _exam_target_paper(exam, subject)
+    tinfo = TARGETS[target]
+    pinfo = tinfo["papers"].get(paper)
+    paper_name = pinfo["name"] if pinfo else ("行测共用" if target == "neimenggu" else "")
+    paper_short = pinfo["short"] if pinfo else ("行测共用" if target == "neimenggu" else "")
+
+    expected = None
+    if target == "guokao" and paper and year:
+        tpl = template_for(target, paper, year)
+        if tpl.get("ok"):
+            expected = sum(n for _, n in tpl["parts"])
+    elif target == "neimenggu" and subject == "行测" and year:
+        tpl = template_for(target, "county", year)
+        if tpl.get("ok"):
+            expected = sum(n for _, n in tpl["parts"])
+
+    if is_ai:
+        status = "原创模拟"
+    elif expected and count is not None:
+        if count < expected * 0.5:
+            status = "残卷"
+        elif count < expected:
+            status = "待核完整性"
+        else:
+            status = "回忆版" if "回忆" in exam else "待核完整性"
+    else:
+        status = "回忆版" if "回忆" in exam else "待核完整性"
+
+    # 该卷命中的目标年度规则是否已核定（用于 T02 提示）
+    rule_year = str(tinfo.get("rule_year") or "")
+    rule_verified = bool(tinfo.get("verified")) and (
+        not year or not rule_year or year == rule_year or bool(expected)
+    )
+    note = ""
+    if not tinfo.get("verified"):
+        note = tinfo.get("unverified_note") or "规则待核对"
+    elif year and rule_year and year != rule_year and target in ("guokao", "neimenggu"):
+        note = tinfo.get("unverified_note") or ""
+
+    return {
+        "exam": exam,
+        "is_ai": is_ai,
+        "year": year,
+        "subject": subject,
+        "target": target,
+        "target_name": tinfo["name"],
+        "target_full_name": tinfo["full_name"],
+        "paper": paper,
+        "paper_name": paper_name,
+        "paper_short": paper_short,
+        "expected": expected,
+        "status": status,
+        "rule_year": rule_year,
+        "rule_source": tinfo.get("rule_source") or "",
+        "rule_verified": rule_verified,
+        "note": note,
+        "origin": "mock" if is_ai else "paper",
+    }
+
+
+def _match_query(meta: dict, q: str) -> bool:
+    words = [w for w in re.split(r"\s+", (q or "").strip()) if w]
+    if not words:
+        return True
+    # 国考驻内蒙古职位仍归国考：同时搜「国考 + 内蒙古」时不把内蒙古当区考限制
+    if any(w in ("国考", "国家公务员") for w in words):
+        words = [w for w in words if w not in ("内蒙古", "内蒙", "区考")]
+    exam = meta.get("exam", "").lower()
+    for w in words:
+        lw = w.lower()
+        if w in ("国考", "国家公务员") or lw == "guokao":
+            if meta.get("target") != "guokao":
+                return False
+        elif w in ("区考", "内蒙", "内蒙古"):
+            if meta.get("target") != "neimenggu":
+                return False
+        elif w == "省考":
+            if meta.get("target") not in ("neimenggu", "other"):
+                return False
+            if not any(k in meta.get("exam", "") for k in ("公务员", "联考", "省考")):
+                return False
+        elif w in ("事业编", "事业单位"):
+            if not any(k in meta.get("exam", "") for k in ("事业单位", "事业编", "职测")):
+                return False
+        elif w == "行测":
+            if meta.get("subject") != "行测":
+                return False
+        elif w == "申论":
+            if meta.get("subject") != "申论":
+                return False
+        else:
+            hay = " ".join([
+                exam,
+                meta.get("target_name", "").lower(),
+                meta.get("paper_name", "").lower(),
+                meta.get("year", ""),
+            ])
+            if lw not in hay:
+                return False
+    return True
+
+
+def matches_filters(meta: dict, target: str = "", year: str = "",
+                    paper: str = "", subject: str = "", status: str = "",
+                    q: str = "") -> bool:
+    """判断一条卷目元数据是否命中目录筛选条件。"""
+    t = (target or "").strip()
+    if t and t not in ("all", "全部"):
+        if t == "shiye_c":
+            t = "other"
+        if t in ("guokao", "neimenggu"):
+            if meta.get("target") != t:
+                return False
+        elif t == "other":
+            if meta.get("target") != "other":
+                return False
+        elif meta.get("target") != t:
+            return False
+    if year and meta.get("year") != str(year).strip():
+        return False
+    p = (paper or "").strip()
+    if p:
+        if meta.get("target") == "neimenggu" and meta.get("subject") == "行测":
+            # 行测按年度共享：两类申论卷别都可见
+            pass
+        elif meta.get("target") == "guokao":
+            if meta.get("paper") != p:
+                return False
+        elif meta.get("target") == "other":
+            if meta.get("paper") not in ("", p, "general"):
+                return False
+        elif meta.get("paper") != p:
+            return False
+    if subject and meta.get("subject") != subject:
+        return False
+    if status and meta.get("status") != status:
+        return False
+    if q and not _match_query(meta, q):
+        return False
+    return True
+
+
+def exam_filter_match(exam: str, target: str = "", paper: str = "",
+                      year: str = "") -> bool:
+    """只按目标/卷别/年度判断一份卷是否属于目标范围（组卷候选过滤用）。"""
+    if not (target or paper or year):
+        return True
+    meta = classify_exam(exam)
+    if year and meta.get("year") != str(year).strip():
+        return False
+    if target in ("guokao", "neimenggu"):
+        if meta.get("target") != target:
+            return False
+    elif target in ("other", "shiye_c"):
+        if meta.get("target") != "other":
+            return False
+    if paper:
+        if meta.get("target") == "guokao":
+            if meta.get("paper") != paper:
+                return False
+        elif meta.get("target") == "neimenggu" and meta.get("subject") == "行测":
+            pass
+        elif meta.get("target") == "other":
+            pass
+        elif meta.get("paper") != paper:
+            return False
+    return True

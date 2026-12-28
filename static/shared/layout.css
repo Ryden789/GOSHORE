@@ -79,6 +79,31 @@ body:has(#tabbar) .study-resume .btn { width: 100%; }
 .home-primary h2 { margin: 0; font: 700 calc(20px * var(--fs)) var(--serif); overflow-wrap: anywhere; }
 .home-primary .study-muted { margin: 8px 0 0; }
 .home-primary-btn { flex-shrink: 0; max-width: 100%; white-space: normal; }
+
+/* EXAM-P0 备考目标条 / 选择器（双端共用） */
+.target-bar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin: 0 0 10px; font-size: calc(13px * var(--fs)); color: var(--ink-2); }
+.target-main { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--ink); font: inherit; cursor: pointer; max-width: 100%; }
+.target-main b { font-weight: 700; overflow-wrap: anywhere; }
+.target-k { color: var(--ink-3); }
+.target-caret { color: var(--cinnabar); }
+.target-secondary b { color: var(--ink); font-weight: 600; }
+.target-note { margin: -4px 0 10px; padding: 7px 11px; border-left: 3px solid var(--amber, #c98a2e); background: var(--paper); color: var(--ink-2); font-size: calc(12px * var(--fs)); border-radius: 4px; overflow-wrap: anywhere; }
+.target-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0 0 8px; padding: 2px 2px 0; font-size: calc(12.5px * var(--fs)); color: var(--ink-2); }
+.target-line-tx { min-width: 0; overflow-wrap: anywhere; }
+.target-line-tx b { color: var(--ink); font-weight: 700; }
+.target-switch { flex-shrink: 0; border: 0; background: transparent; color: var(--cinnabar); font: inherit; font-weight: 600; cursor: pointer; padding: 6px 4px; }
+.target-modal { position: fixed; inset: 0; z-index: 10050; background: rgba(43,38,32,.42); display: flex; align-items: center; justify-content: center; padding: 16px; }
+.target-modal-card { width: min(460px, 100%); max-height: 88vh; overflow-y: auto; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; box-shadow: 0 12px 36px rgba(43,38,32,.24); }
+.target-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.target-modal-head h3 { margin: 0; font: 700 calc(17px * var(--fs)) var(--serif); }
+.target-x { border: 0; background: transparent; color: var(--ink-2); font-size: 22px; line-height: 1; padding: 4px 8px; cursor: pointer; }
+.target-field { margin: 12px 0; }
+.target-field label { display: block; margin-bottom: 5px; font-size: calc(12.5px * var(--fs)); color: var(--ink-2); }
+.target-field select, .target-field input { width: 100%; box-sizing: border-box; min-height: 38px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); font: inherit; font-size: calc(13.5px * var(--fs)); }
+.target-hint { margin-top: 6px; font-size: calc(12px * var(--fs)); color: var(--ink-3); line-height: 1.65; overflow-wrap: anywhere; }
+.target-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; flex-wrap: wrap; }
+.target-actions .btn { min-width: 92px; }
+@media(max-width:600px) { .target-modal { align-items: flex-end; padding: 0; } .target-modal-card { width: 100%; max-height: 86vh; border-radius: 14px 14px 0 0; padding: 16px 16px calc(14px + env(safe-area-inset-bottom, 0px)); } }
 .home-primary-msg { flex-basis: 100%; min-height: 0; color: var(--cinnabar); font-size: calc(12.5px * var(--fs)); overflow-wrap: anywhere; }
 .home-primary-msg:empty { display: none; }
 body:has(#tabbar) .home-primary { padding: 16px; margin-bottom: 12px; }

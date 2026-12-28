@@ -42,6 +42,7 @@ from . import (
     db,
     essay_rubric,
     exam_bank,
+    exam_targets,
     formula_drill,
     importer,
     interview,
@@ -70,6 +71,7 @@ from .config import (
     STATIC_DIR,
     SYNC_KEYS,
     SYNC_REMOTE_DEFAULT,
+    exam_targets_patch,
     goal_patch,
     load_settings,
     reminder_patch,
@@ -1399,29 +1401,38 @@ class PaperIn(BaseModel):
     kaodian: str = ""
     n: int = 10
     trap: bool = False     # 疑点陷阱题集：只抽「确认问题」的题
+    target: str = ""       # EXAM-P0 目标卷源范围（guokao / neimenggu / other）
+    paper: str = ""
+    year: str = ""
 
 
 @app.post("/api/paper")
 def api_paper(b: PaperIn):
     n = max(1, min(30, b.n))
-    ids = db.random_paper(b.module, b.kaodian, n, trap=b.trap)
+    ids = db.random_paper(b.module, b.kaodian, n, trap=b.trap,
+                          target=b.target, paper=b.paper, year=b.year)
     # 严格匹配的题池回传前端：题库凑不满时 random_paper 会按「同考点大类 →
     # 同模块 → 全库」补真题，前端据此提示「补了几道、全部取自题库」。
     # strict_pool 不传 trap 的补充口径，只反映用户所选范围的真实题量。
-    pool = db.count_paper_pool(b.module, b.kaodian, trap=b.trap)
+    pool = db.count_paper_pool(b.module, b.kaodian, trap=b.trap,
+                               target=b.target, paper=b.paper, year=b.year)
     return {"ids": ids, "requested": n, "returned": len(ids), "strict_pool": pool}
 
 
 @app.post("/api/paper/adaptive")
 def api_paper_adaptive(b: PaperIn):
     """自适应组卷：按掌握度加权抽题，弱项优先（功能 1.1）。"""
-    return {"ids": db.adaptive_paper(b.module, max(1, min(30, b.n)), b.kaodian)}
+    return {"ids": db.adaptive_paper(
+        b.module, max(1, min(30, b.n)), b.kaodian,
+        target=b.target, paper=b.paper, year=b.year)}
 
 
 @app.post("/api/paper/sequential")
 def api_paper_sequential(b: PaperIn):
     """顺序组卷（功能 1.1 顺序模式）：按题目 id 升序。"""
-    return {"ids": db.sequential_paper(b.module, b.kaodian, max(1, min(50, b.n)))}
+    return {"ids": db.sequential_paper(
+        b.module, b.kaodian, max(1, min(50, b.n)),
+        target=b.target, paper=b.paper, year=b.year)}
 
 
 # ---------------- 练习草稿（N1 断点续做） ----------------
@@ -2006,6 +2017,8 @@ class SettingsIn(BaseModel):
     # G2 每日目标（0=该项不设目标）
     daily_goal_questions: int | None = None
     daily_goal_minutes: int | None = None
+    # EXAM-P0 备考目标（主攻/同时准备/卷别/目标年度）
+    exam_targets: dict | None = None
 
 
 @app.post("/api/settings")
@@ -2030,8 +2043,19 @@ def api_settings_set(b: SettingsIn):
     # AI 深度思考开关：与手机端共用同一归一化（非法值丢弃）
     patch.pop("ai_thinking", None)
     patch.update(thinking_patch(raw))
+    # EXAM-P0 备考目标：归一化后落盘（非法值丢弃）
+    patch.pop("exam_targets", None)
+    patch.update(exam_targets_patch(raw))
     save_settings(patch)
     return {"ok": True}
+
+
+@app.get("/api/exam-targets")
+def api_exam_targets():
+    """备考目标目录 + 当前用户目标（桌面与移动同构）。"""
+    st = load_settings()
+    return {"catalog": exam_targets.catalog(),
+            "current": st.get("exam_targets") or exam_targets.default_targets()}
 
 
 # ---------------- F6 错因标签 / F7 间隔复习 ----------------
@@ -2144,12 +2168,17 @@ def api_cards_weak():
 # ---------------- F5 真实配比模考 ----------------
 
 class ExamTemplateIn(BaseModel):
-    key: str = "guokao"     # guokao / shiye_c
+    key: str = "guokao"     # 兼容旧 key：guokao / shiye_c
+    target: str = ""        # EXAM-P0：目标 / 卷别 / 练习卷年度
+    paper: str = ""
+    year: str = ""
 
 
 @app.post("/api/exam-template")
 def api_exam_template(b: ExamTemplateIn):
-    return db.template_paper(b.key)
+    if b.target:
+        return db.template_paper(target=b.target, paper=b.paper, year=b.year)
+    return db.template_paper(key=b.key)
 
 
 # ---------------- 就地跳下一题 / 学习时长 ----------------
@@ -3182,8 +3211,17 @@ def api_essay_question_detail(qid: str):
 # ---------------- 真题套卷 ----------------
 
 @app.get("/api/exams")
-def api_exams():
-    return {"items": db.list_exams()}
+def api_exams(target: str = "", year: str = "", paper: str = "",
+              subject: str = "", status: str = "", q: str = "",
+              limit: int = 600, offset: int = 0):
+    """真题套卷目录：筛选在截断前完成，保留卷名别名与年度/卷别元数据。"""
+    res = db.list_exams_filtered(
+        limit=max(1, min(2000, limit)), target=target, year=year,
+        paper=paper, subject=subject, status=status, q=q,
+        offset=max(0, offset))
+    res["filters"] = {"target": target, "year": year, "paper": paper,
+                      "subject": subject, "status": status, "q": q}
+    return res
 
 
 class ExamPaperIn(BaseModel):
@@ -3194,8 +3232,16 @@ class ExamPaperIn(BaseModel):
 def api_exam_paper(b: ExamPaperIn):
     ids = db.exam_paper_ids(b.exam)
     n = len(ids)
-    minutes = max(10, round(n * 0.89)) if n else 0
-    return {"ids": ids, "minutes": minutes, "name": b.exam}
+    meta = db.exam_paper_meta(b.exam)
+    if meta.get("target") in ("guokao", "neimenggu") and meta.get("subject") == "行测":
+        minutes = 120 if n else 0
+    else:
+        minutes = max(10, round(n * 0.89)) if n else 0
+    return {
+        "ids": ids, "minutes": minutes, "name": b.exam,
+        "origin": "paper", "source_label": "原卷 · 真题套卷",
+        **meta,
+    }
 
 
 # ---------------- C类职测智能组卷 ----------------

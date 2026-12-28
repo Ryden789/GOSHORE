@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -2250,6 +2251,250 @@ def check_browser():
         finally:
             if octx is not None:
                 octx.close()
+
+        # ---- EXAM-P0：双目标选择 / 卷目筛选 / 政治理论模板入口（T01/T02/T06/T12 子集）
+        TARGET_NAME = "EXAM-P0 双目标：首页目标条与切换、卷目筛选、模板入口与实际卷一致"
+        try:
+            problems = []
+            errs = []
+
+            def watch(page):
+                page.on("pageerror", lambda e: errs.append(str(e)))
+
+            # 1) 接口冒烟：默认沿用事业单位 C 类，目录筛选与模板/原卷元数据齐全
+            code, cur = http_get("/api/settings")
+            if code != 200 or (cur.get("exam_targets") or {}).get("primary") != "shiye_c":
+                http_post("/api/settings", {"exam_targets": {
+                    "primary": "shiye_c", "secondary": "",
+                    "papers": {"shiye_c": "c"}, "years": {"shiye_c": "2026"}}})
+            code, cat = http_get("/api/exam-targets")
+            if code != 200 or not (cat.get("catalog") or {}).get("targets"):
+                problems.append(f"/api/exam-targets 异常：HTTP {code}")
+            code, ex = http_get("/api/exams?target=guokao&year=2026&paper=city&limit=5")
+            ex_items = ex.get("items") or []
+            if code != 200 or not ex_items:
+                problems.append(f"/api/exams 筛选无结果：HTTP {code}")
+            else:
+                it = ex_items[0]
+                if it.get("paper") != "city" or it.get("year") != "2026" or it.get("c", 0) < 100:
+                    problems.append(f"卷目元数据异常：{ {k: it.get(k) for k in ('year','paper','c','status')} }")
+                code, ep = http_post("/api/exam-paper", {"exam": it["exam"]})
+                if (code != 200 or ep.get("origin") != "paper" or ep.get("paper") != "city"
+                        or ep.get("minutes") != 120 or len(ep.get("ids") or []) < 100):
+                    problems.append(f"原卷来源/元数据异常：HTTP {code} origin={ep.get('origin')} min={ep.get('minutes')}")
+            code, exq = http_get("/api/exams?q=" + urllib.parse.quote("区考") + "&limit=10")
+            q_items = exq.get("items") or []
+            if code != 200 or not q_items or any(i.get("target") != "neimenggu" for i in q_items):
+                problems.append(f"区考别名映射异常：HTTP {code} n={len(q_items)}")
+            code, tpl = http_post("/api/exam-template", {
+                "target": "guokao", "paper": "city", "year": "2027"})
+            tparts = {p["module"]: p for p in (tpl.get("parts") or [])}
+            if (code != 200 or not tpl.get("ok") or tpl.get("origin") != "mock"
+                    or tpl.get("verified") is not False or "待公布" not in (tpl.get("note") or "")
+                    or "政治理论" not in tparts or tparts["政治理论"]["avail"] <= 0):
+                problems.append(f"模板接口/政治理论拆分异常：HTTP {code} ok={tpl.get('ok')} "
+                                f"verified={tpl.get('verified')} parts={list(tparts)}")
+
+            # 2) 桌面首页：目标条在主 CTA 上方，双目标选择并持久化
+            pd = browser.new_page(viewport={"width": 1440, "height": 900})
+            watch(pd)
+            pd.add_init_script(INIT_JS)
+            pd.goto(BASE + "/index.html#/home", wait_until="domcontentloaded", timeout=30000)
+            pd.wait_for_selector("#targetSwitch", timeout=20000)
+            bar0 = pd.locator("#targetBar").inner_text()
+            if "主攻" not in bar0:
+                problems.append(f"桌面首页目标条缺失：{bar0!r}")
+            above = pd.evaluate("""() => {
+              const t = document.getElementById('targetBar'), c = document.getElementById('homeCta');
+              return !!(t && c && t.getBoundingClientRect().top <= c.getBoundingClientRect().top);
+            }""")
+            if not above:
+                problems.append("桌面目标条不在主 CTA 上方")
+            pd.locator("#targetSwitch").click()
+            pd.wait_for_selector("#targetModal", timeout=4000)
+            pd.select_option("#tgPrimary", "neimenggu")
+            pd.select_option("#tgPaper", "county")
+            pd.select_option("#tgSecondary", "guokao")
+            pd.wait_for_selector("#tgSecWrap:not([hidden])", timeout=3000)
+            pd.select_option("#tgSecondaryPaper", "city")
+            pd.fill("#tgYear", "2026")
+            pd.locator("#tgSave").click()
+            pd.wait_for_function("!document.querySelector('#targetModal')", timeout=6000)
+            pd.wait_for_function(
+                "document.querySelector('#targetBar') && document.querySelector('#targetBar').textContent.includes('内蒙古')",
+                timeout=8000)
+            bar1 = pd.locator("#targetBar").inner_text()
+            if "内蒙古" not in bar1 or "国考" not in bar1:
+                problems.append(f"桌面双目标保存后展示异常：{bar1!r}")
+            code, saved = http_get("/api/settings")
+            et = saved.get("exam_targets") or {}
+            if et.get("primary") != "neimenggu" or et.get("secondary") != "guokao":
+                problems.append(f"桌面目标未持久化：{et}")
+
+            # 3) 桌面练习中心：目标筛选默认跟随主攻，可按年度/卷别筛出正确卷别与模板按钮
+            pd.evaluate("location.hash = '#/paper'")
+            pd.wait_for_selector("#catTarget", timeout=20000)
+            if pd.input_value("#catTarget") != "neimenggu":
+                problems.append(f"桌面卷目筛选未跟随主攻目标：{pd.input_value('#catTarget')}")
+            pd.select_option("#catTarget", "guokao")
+            pd.wait_for_timeout(200)
+            pd.select_option("#catYear", "2026")
+            pd.select_option("#catPaper", "city")
+            pd.wait_for_function(
+                "() => { const m = document.getElementById('examMsg');"
+                " const o = [...document.querySelectorAll('#examSel option')];"
+                " return !!m && m.textContent.includes('2026 年')"
+                " && o.length === 1 && o[0].textContent.includes('2026年国家公务员'); }",
+                timeout=10000)
+            pd.evaluate("""() => {
+              const s = document.getElementById('examSel');
+              const o = [...s.options].find(x => x.textContent.includes('地市级'));
+              if (o) { s.value = o.value; s.dispatchEvent(new Event('change')); }
+            }""")
+            meta = pd.locator("#examMeta").inner_text()
+            if "2026 年" not in meta or "国考" not in meta or not ("市地" in meta or "地市" in meta) or "回忆版" not in meta:
+                problems.append(f"桌面卷目预览元数据异常：{meta!r}")
+            tpl_text = pd.locator("#tplRow").inner_text()
+            if "国考" not in tpl_text or "市地" not in tpl_text:
+                problems.append(f"桌面模板按钮未按目标/卷别动态展示：{tpl_text!r}")
+            pd.locator("#catClear").click()
+            pd.wait_for_timeout(300)
+            if pd.input_value("#catTarget") != "" or pd.input_value("#catYear") != "":
+                problems.append("桌面清除筛选未清空目标/年度")
+            pd.close()
+
+            # 4) 手机首页 + 练习中心：目标行在顶栏下方，切换后首屏确认目标，实际卷与预览一致
+            pm = browser.new_page(viewport={"width": 390, "height": 844})
+            watch(pm)
+            pm.add_init_script(INIT_JS)
+            pm.goto(BASE + "/m/#/home", wait_until="domcontentloaded", timeout=30000)
+            pm.wait_for_selector("#targetSwitch", timeout=20000)
+            mline = pm.locator("#targetBar").inner_text()
+            if "主攻" not in mline or "内蒙古" not in mline:
+                problems.append(f"手机首页目标行异常：{mline!r}")
+            mabove = pm.evaluate("""() => {
+              const t = document.getElementById('targetBar'), c = document.getElementById('homeCta');
+              return !!(t && c && t.getBoundingClientRect().top <= c.getBoundingClientRect().top);
+            }""")
+            if not mabove:
+                problems.append("手机目标行不在主 CTA 上方")
+            pm.locator("#targetSwitch").click()
+            pm.wait_for_selector("#targetModal", timeout=4000)
+            pm.select_option("#tgPrimary", "guokao")
+            pm.select_option("#tgPaper", "city")
+            pm.select_option("#tgSecondary", "")
+            pm.locator("#tgSave").click()
+            pm.wait_for_function("!document.querySelector('#targetModal')", timeout=6000)
+            pm.wait_for_function(
+                "document.querySelector('#targetBar') && document.querySelector('#targetBar').textContent.includes('国考')",
+                timeout=8000)
+            mline2 = pm.locator("#targetBar").inner_text()
+            if "国考" not in mline2 or "市地" not in mline2:
+                problems.append(f"手机切换目标后展示异常：{mline2!r}")
+
+            pm.evaluate("location.hash = '#/training'")
+            pm.wait_for_selector("#quickDesc", timeout=20000)
+            pm.wait_for_function(
+                "document.querySelector('#quickDesc') && document.querySelector('#quickDesc').textContent.includes('国考')",
+                timeout=8000)
+            qdesc = pm.locator("#quickDesc").inner_text()
+            if "市地" not in qdesc:
+                problems.append(f"手机练习中心首屏未确认目标：{qdesc!r}")
+            pm.locator("#examFold summary").click()
+            pm.wait_for_selector("#mCatTarget", timeout=8000)
+            if pm.input_value("#mCatTarget") != "guokao":
+                problems.append(f"手机卷目筛选未跟随目标：{pm.input_value('#mCatTarget')}")
+            pm.wait_for_timeout(200)
+            pm.select_option("#mCatYear", "2026")
+            pm.select_option("#mCatPaper", "city")
+            pm.wait_for_function(
+                "() => { const m = document.getElementById('examMsg');"
+                " const o = [...document.querySelectorAll('#examSel option')];"
+                " return !!m && m.textContent.includes('2026 年')"
+                " && o.length === 1 && o[0].textContent.includes('2026年国家公务员'); }",
+                timeout=10000)
+            pm.evaluate("""() => {
+              const s = document.getElementById('examSel');
+              const o = [...s.options].find(x => x.textContent.includes('地市级'));
+              if (o) { s.value = o.value; s.dispatchEvent(new Event('change')); }
+            }""")
+            mmeta = pm.locator("#examMeta").inner_text()
+            if "2026 年" not in mmeta or not ("市地" in mmeta or "地市" in mmeta) or "回忆版" not in mmeta:
+                problems.append(f"手机卷目预览元数据异常：{mmeta!r}")
+            preview_exam = pm.input_value("#examSel")
+            captured = {}
+
+            def paper_handler(route):
+                body = json.loads(route.request.post_data or "{}")
+                captured["exam"] = body.get("exam")
+                route.fulfill(status=200, content_type="application/json", body=json.dumps({
+                    "ids": [1, 2], "minutes": 120, "name": body.get("exam"),
+                    "origin": "paper", "source_label": "原卷 · 真题套卷",
+                    "year": "2026", "paper": "city", "paper_name": "市地及以下综合管理类",
+                    "status": "回忆版", "target": "guokao",
+                }, ensure_ascii=False))
+
+            pm.route("**/api/exam-paper", paper_handler)
+            pm.locator("#examGo").click()
+            pm.wait_for_function(
+                "document.querySelector('#mTitle') && document.querySelector('#mTitle').textContent.includes('2026 年')",
+                timeout=15000)
+            mtitle = pm.locator("#mTitle").inner_text()
+            if captured.get("exam") != preview_exam:
+                problems.append(f"实际取卷与预览不一致：预览={preview_exam!r} 实际={captured.get('exam')!r}")
+            if "市地" not in mtitle or "原卷" not in mtitle or "2026 年" not in mtitle:
+                problems.append(f"手机首屏未确认实际卷别/来源：{mtitle!r}")
+            pm.unroute("**/api/exam-paper")
+
+            # 5) 手机模板入口：按当前目标展示卷别按钮，结果写明来源/待公布/缺口
+            pm.evaluate("route()")
+            pm.wait_for_selector("#tplFold", timeout=20000)
+            pm.locator("#tplFold summary").click()
+            pm.wait_for_selector("#mTplBox .tpl-btn", timeout=6000)
+            mtpl_text = pm.locator("#mTplBox").inner_text()
+            if "国考" not in mtpl_text or "市地" not in mtpl_text:
+                problems.append(f"手机模板入口按钮异常：{mtpl_text!r}")
+            captured_tpl = {}
+
+            def tpl_handler(route):
+                body = json.loads(route.request.post_data or "{}")
+                captured_tpl.update(body)
+                route.fulfill(status=200, content_type="application/json", body=json.dumps({
+                    "ok": False,
+                    "error": "当前目标与年度暂无可用真题，已列出各模块缺口",
+                    "name": "国考 · 地市级 行测（2026 配比）", "ids": [],
+                    "origin": "mock",
+                    "source_label": "模拟组卷 · 题库真题按配比抽取",
+                    "target": "guokao", "paper": "city", "year": "2026",
+                    "target_year": "2027", "verified": False,
+                    "note": "2027 年度题量待公布/待核对，按 2026 年回忆卷配比练习",
+                    "lack": ["政治理论（题库暂无）"], "parts": [], "scale": 0.1,
+                }, ensure_ascii=False))
+
+            pm.route("**/api/exam-template", tpl_handler)
+            pm.locator("#mTplBox .tpl-btn").first.click()
+            pm.wait_for_function(
+                "document.querySelector('#mTplMsg') && document.querySelector('#mTplMsg').textContent.includes('缺口')",
+                timeout=10000)
+            mtplmsg = pm.locator("#mTplMsg").inner_text()
+            if "待公布" not in mtplmsg or "缺口" not in mtplmsg or "2026 年配比" not in mtplmsg:
+                problems.append(f"手机模板结果提示异常：{mtplmsg!r}")
+            if captured_tpl.get("target") != "guokao" or captured_tpl.get("paper") != "provincial":
+                problems.append(f"手机模板请求目标/卷别异常：{captured_tpl}")
+            pm.unroute("**/api/exam-template")
+            pm.close()
+
+            if errs:
+                problems.append("页面 JS 错误：" + "；".join(errs[:3]))
+            # 收尾恢复默认事业单位 C 类，避免影响后续人工打开
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "shiye_c", "secondary": "",
+                "papers": {"shiye_c": "c"}, "years": {"shiye_c": "2026"}}})
+            record(not problems, TARGET_NAME,
+                   "；".join(problems[:5]) if problems else
+                   "目标目录/筛选/模板接口通过；桌面与手机目标条位置/切换/持久化、卷目筛选、模板入口与实际卷一致")
+        except Exception as e:
+            record(False, TARGET_NAME, f"异常：{e}")
 
         browser.close()
 

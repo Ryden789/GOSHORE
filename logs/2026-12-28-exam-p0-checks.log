@@ -1,0 +1,10 @@
+﻿== py_compile ==
+py_compile exit=0
+== node --check ==
+app.js exit=0
+m.js exit=0
+core.js exit=0
+== ruff ==
+ruff exit=0
+== pytest test_exam_targets ==
+pytest exit=0

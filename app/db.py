@@ -13,12 +13,34 @@ import time
 from datetime import date as _date
 from pathlib import Path
 
-from . import parser
+from . import exam_targets, parser
 from . import qid as qidmod
 from .config import BUNDLE_DIR, CONTENT_DB_PATH, DB_PATH, USER_DB_PATH, load_settings
 from .logging_setup import get_logger
 
 log = get_logger(__name__)
+
+# EXAM-P0 政治理论拆分：源库把政治理论放在 module='常识判断' 下，用 data.src 区分。
+# 查询时派生「有效模块」，不改题库原始 module/data，旧导出与整卷题序仍可回滚。
+POLITICAL_THEORY = exam_targets.POLITICAL_THEORY
+POLITICAL_SRC = exam_targets.POLITICAL_SRC
+
+
+def _eff_module_sql(alias: str = "") -> str:
+    """SQL 有效模块表达式：政治理论从常识判断中单列，其余原样返回。"""
+    p = f"{alias}." if alias else ""
+    return (
+        f"CASE WHEN {p}module='常识判断' AND json_valid({p}data) "
+        f"AND json_extract({p}data,'$.src')='{POLITICAL_SRC}' "
+        f"THEN '{POLITICAL_THEORY}' ELSE {p}module END"
+    )
+
+
+def _module_where(module: str, alias: str = "") -> tuple[str, list]:
+    """按有效模块生成 WHERE 片段；空模块不过滤。"""
+    if not module:
+        return "", []
+    return f"{_eff_module_sql(alias)}=?", [module]
 
 # 随 exe / 仓库分发的示例题库（只读资源，跟着打包产物走，不写用户目录）。
 # 全新安装时用它垫底，避免开箱是「题库 0 道」的空壳；用户导入自己的题库后
@@ -1920,8 +1942,13 @@ def search_docs(
         ("region", region), ("year", year),
     ]:
         if val:
-            where.append(f"{col}=?")
-            args.append(val)
+            if col == "module":
+                frag, a = _module_where(val)
+                where.append(frag)
+                args.extend(a)
+            else:
+                where.append(f"{col}=?")
+                args.append(val)
     sql = "SELECT " + _LIST_COLS + " FROM documents"
     if where:
         sql += " WHERE " + " AND ".join(where)
@@ -2246,8 +2273,16 @@ def facets() -> dict:
                 f"SELECT DISTINCT {col} FROM documents WHERE {col}!='' ORDER BY {col}"
             )
         ]
+    mod_counts = {
+        r["m"]: r["c"]
+        for r in conn.execute(
+            f"SELECT {_eff_module_sql()} m, COUNT(*) c FROM documents "
+            "WHERE module!='' GROUP BY m"
+        )
+    }
     out = {
-        "modules": vals("module"),
+        "modules": sorted(mod_counts),
+        "module_counts": mod_counts,
         "daclass": vals("daclass"),
         "regions": vals("region"),
         "years": vals("year"),
@@ -2275,10 +2310,10 @@ def library_summary() -> dict:
         for r in conn.execute("SELECT kind, COUNT(*) c FROM documents GROUP BY kind")
     }
     modules = [
-        {"module": r["module"], "c": r["c"]}
+        {"module": r["m"], "c": r["c"]}
         for r in conn.execute(
-            "SELECT module, COUNT(*) c FROM documents "
-            "WHERE kind='真题' AND module!='' GROUP BY module")
+            f"SELECT {_eff_module_sql()} m, COUNT(*) c FROM documents "
+            "WHERE kind='真题' AND module!='' GROUP BY m ORDER BY c DESC")
     ]
     conn.close()
     return {"total": total, "by_kind": counts, "modules": modules}
@@ -3081,12 +3116,49 @@ def mastery_map() -> dict[int, float]:
         conn.close()
 
 
-def adaptive_pool(module: str = "", kaodian: str = "") -> list[tuple[int, float]]:
+def _allowed_exam_names(conn, target: str = "", paper: str = "",
+                        year: str = "") -> list[str] | None:
+    """目标/卷别/年度筛选后的卷名集合；未指定筛选时返回 None（不过滤）。
+
+    与 list_exams 使用同一套残片归并：同一份卷的旧残片名不进入候选池，
+    避免把「地市级」与「地市级网友回忆版」当成两套卷重复抽题。
+    """
+    if not (target or paper or year):
+        return None
+    rows = conn.execute(
+        "SELECT exam, COUNT(*) c FROM documents WHERE kind='真题' AND exam!='' "
+        "AND module NOT IN ('申论','综合分析') GROUP BY exam"
+    ).fetchall()
+    groups: dict[str, list] = {}
+    for r in rows:
+        groups.setdefault(_exam_key(r["exam"]), []).append(r)
+    kept = []
+    for group in groups.values():
+        group.sort(key=lambda r: -r["c"])
+        full = group[0]["c"]
+        kept.append(group[0])
+        kept.extend(r for r in group[1:] if r["c"] * 2 > full)
+    return [
+        r["exam"] for r in kept
+        if exam_targets.exam_filter_match(r["exam"], target, paper, year)
+    ]
+
+
+def _exam_in_clause(names: list[str] | None, col: str = "exam") -> tuple[str, tuple]:
+    if names is None:
+        return "", ()
+    if not names:
+        return " AND 0", ()
+    return (f" AND {col} IN ({','.join('?' * len(names))})", tuple(names))
+
+
+def adaptive_pool(module: str = "", kaodian: str = "", target: str = "",
+                  paper: str = "", year: str = "") -> list[tuple[int, float]]:
     """自适应组卷的候选池 `[(doc_id, 掌握度), ...]`。
 
-    仅取真题（kind='真题'），module / kaodian 可选过滤。抽签逻辑见
-    `weighted_sample()`——把「取数据」和「按权重抽签」拆开，是为了让加权规则
-    能用统计型测试大规模验证（抽样不必反复开库）。
+    仅取真题（kind='真题'），module / kaodian 可选过滤；target/paper/year 按目标
+    卷源范围过滤。抽签逻辑见 `weighted_sample()`——把「取数据」和「按权重抽签」
+    拆开，是为了让加权规则能用统计型测试大规模验证（抽样不必反复开库）。
     """
     conn = connect()
     try:
@@ -3094,15 +3166,21 @@ def adaptive_pool(module: str = "", kaodian: str = "") -> list[tuple[int, float]
         where = ["d.kind='真题'"]
         args: list = [MASTERY_DEFAULT]
         if module:
-            where.append("d.module=?")
-            args.append(module)
+            frag, a = _module_where(module, "d")
+            where.append(frag)
+            args.extend(a)
         if kaodian:
             where.append("d.kaodian=?")
             args.append(kaodian)
+        names = _allowed_exam_names(conn, target, paper, year)
+        if names is not None and not names:
+            return []
+        exam_sql, exam_args = _exam_in_clause(names, "d.exam")
+        args.extend(exam_args)
         rows = conn.execute(
             f"""SELECT d.id AS id, COALESCE(m.score, ?) AS score
                 FROM documents d LEFT JOIN mastery m ON m.doc_id={_progress_key_sql('mastery')}
-                WHERE {' AND '.join(where)}""",
+                WHERE {' AND '.join(where)}{exam_sql}""",
             args,
         ).fetchall()
     finally:
@@ -3138,19 +3216,24 @@ def weighted_sample(pool: list[tuple[int, float]], n: int,
     return out
 
 
-def adaptive_paper(module: str = "", n: int = 15, kaodian: str = "") -> list[int]:
+def adaptive_paper(module: str = "", n: int = 15, kaodian: str = "",
+                   target: str = "", paper: str = "", year: str = "") -> list[int]:
     """自适应组卷：按掌握度加权抽样，掌握度越低越容易被抽中。
 
     - 仅从真题（kind='真题'）中抽；module / kaodian 可选过滤。
+    - target/paper/year 限定目标卷源范围；范围内无题时不跨范围乱补。
     - 权重 = 1 - 掌握度，设 MASTERY_WEIGHT_FLOOR 下限避免已掌握题完全抽不到。
     - 加权无放回抽样，返回 doc_id 列表。
     - 池子里题不够时按「同考点大类 → 同模块 → 全库」补真题（不 AI 生成）。
     """
-    ids = weighted_sample(adaptive_pool(module, kaodian), n)
+    ids = weighted_sample(adaptive_pool(module, kaodian, target, paper, year), n)
     if len(ids) < n:
         conn = connect()
         try:
-            ids.extend(_supplement_paper_ids(conn, module, kaodian, n - len(ids), ids))
+            names = _allowed_exam_names(conn, target, paper, year)
+            if names is None or names:
+                ids.extend(_supplement_paper_ids(
+                    conn, module, kaodian, n - len(ids), ids, names))
         finally:
             conn.close()
     return ids
@@ -3163,8 +3246,9 @@ def _kaodian_mastery_all(module: str = "") -> list[dict]:
     """
     conn = connect()
     _ensure_mastery(conn)
-    mod_where = "AND d.module=?" if module else ""
-    args = [module] if module else []
+    mod_where, margs = (_module_where(module, "d") if module else ("", []))
+    mod_where = f"AND {mod_where}" if mod_where else ""
+    args = list(margs)
     # 考点维度：正确率/题量/最近练习（来自作答）
     #
     # 必须先把「作答 → 当前题目 id」解析成物化 CTE，再与 documents 等值 JOIN。
@@ -3178,13 +3262,13 @@ def _kaodian_mastery_all(module: str = "") -> list[dict]:
         f"""WITH ans AS MATERIALIZED (
                 SELECT a.correct, a.created_at, {_resolved_doc_sql('a')} AS rid
                 FROM answers a)
-            SELECT d.module, d.kaodian,
+            SELECT {_eff_module_sql('d')} module, d.kaodian,
                    SUM(CASE WHEN ans.correct IS NOT NULL THEN 1 ELSE 0 END) n,
                    SUM(CASE WHEN ans.correct=1 THEN 1 ELSE 0 END) ok,
                    MAX(ans.created_at) last_at
             FROM ans CROSS JOIN documents d ON d.id=ans.rid
             WHERE d.kind='真题' AND d.kaodian!='' {mod_where}
-            GROUP BY d.module, d.kaodian""",
+            GROUP BY {_eff_module_sql('d')}, d.kaodian""",
         args,
     ).fetchall():
         stat[(r["module"], r["kaodian"])] = {
@@ -3192,11 +3276,11 @@ def _kaodian_mastery_all(module: str = "") -> list[dict]:
     # 考点维度：题量 + 平均掌握度（来自题库，含未练）
     total: dict[tuple, dict] = {}
     for r in conn.execute(
-        f"""SELECT d.module, d.kaodian, COUNT(*) q,
+        f"""SELECT {_eff_module_sql('d')} module, d.kaodian, COUNT(*) q,
                    AVG(COALESCE(m.score, {MASTERY_DEFAULT})) am
             FROM documents d LEFT JOIN mastery m ON m.doc_id={_progress_key_sql('mastery')}
             WHERE d.kind='真题' AND d.kaodian!='' {mod_where}
-            GROUP BY d.module, d.kaodian""",
+            GROUP BY {_eff_module_sql('d')}, d.kaodian""",
         args,
     ).fetchall():
         total[(r["module"], r["kaodian"])] = {"q": r["q"], "am": r["am"]}
@@ -3317,16 +3401,25 @@ def review_dashboard() -> dict:
     return out
 
 
-def sequential_paper(module: str = "", kaodian: str = "", n: int = 10) -> list[int]:
+def sequential_paper(module: str = "", kaodian: str = "", n: int = 10,
+                     target: str = "", paper: str = "", year: str = "") -> list[int]:
     """顺序组卷（功能 1.1 的「顺序模式」）：按 doc_id 升序取题，便于系统化推进。"""
     conn = connect()
     where, args = ["kind='真题'"], []
     if module:
-        where.append("module=?"); args.append(module)
+        frag, a = _module_where(module)
+        where.append(frag); args.extend(a)
     if kaodian:
         where.append("kaodian LIKE ?"); args.append(kaodian + "%")
+    names = _allowed_exam_names(conn, target, paper, year)
+    if names is not None and not names:
+        conn.close()
+        return []
+    exam_sql, exam_args = _exam_in_clause(names)
+    args.extend(exam_args)
     rows = conn.execute(
-        f"SELECT id FROM documents WHERE {' AND '.join(where)} ORDER BY id LIMIT ?",
+        f"SELECT id FROM documents WHERE {' AND '.join(where)}{exam_sql} "
+        "ORDER BY id LIMIT ?",
         tuple(args) + (max(1, min(50, n)),),
     ).fetchall()
     conn.close()
@@ -3334,17 +3427,22 @@ def sequential_paper(module: str = "", kaodian: str = "", n: int = 10) -> list[i
 
 
 def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
-                          taken: list[int]) -> list[int]:
+                          taken: list[int],
+                          exam_names: list[str] | None = None) -> list[int]:
     """严格筛选凑不满题量时，按「同考点大类 → 同模块 → 全库」逐级补真题。
 
     只抽题库里的真题（kind='真题'），**不调用 AI 生成**——组卷的题必须能在
     「题目详情」里查到原卷出处。补入题会排除 taken 与本次已补的题，不会重复。
     资料分析始终整篇材料补（material_fp 分组），不把同一篇材料的几个小题拆散；
     其他模块只取独立题（material_fp=''），避免把资料分析小题混进行测卷。
+    政治理论单列后不在缺题时回落到全库，避免把常识/资料题当作政治理论。
     """
     out: list[int] = []
     if need <= 0:
         return out
+    if exam_names is not None and not exam_names:
+        return out
+    exam_sql, exam_args = _exam_in_clause(exam_names)
 
     def _take(where: str, args: tuple, limit: int) -> list[int]:
         if limit <= 0:
@@ -3352,9 +3450,9 @@ def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
         cur = list(set(taken) | set(out))
         excl = f" AND id NOT IN ({','.join('?' * len(cur))})" if cur else ""
         rows = conn.execute(
-            f"SELECT id FROM documents WHERE kind='真题' AND {where}{excl}"
-            " ORDER BY RANDOM() LIMIT ?",
-            tuple(args) + tuple(cur) + (limit,),
+            f"SELECT id FROM documents WHERE kind='真题' AND {where}"
+            f"{exam_sql}{excl} ORDER BY RANDOM() LIMIT ?",
+            tuple(args) + exam_args + tuple(cur) + (limit,),
         ).fetchall()
         return [r["id"] for r in rows]
 
@@ -3368,14 +3466,17 @@ def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
             excl = f" AND id NOT IN ({','.join('?' * len(cur))})" if cur else ""
             fp = conn.execute(
                 "SELECT DISTINCT material_fp FROM documents WHERE kind='真题'"
-                f" AND material_fp!='' AND {where}{excl} ORDER BY RANDOM() LIMIT 1",
-                tuple(args) + tuple(cur),
+                f" AND material_fp!='' AND {where}{exam_sql}{excl}"
+                " ORDER BY RANDOM() LIMIT 1",
+                tuple(args) + exam_args + tuple(cur),
             ).fetchone()
             if not fp:
                 return
+            sub_exam, sub_args = _exam_in_clause(exam_names)
             for s in conn.execute(
-                "SELECT id FROM documents WHERE kind='真题' AND material_fp=? ORDER BY id",
-                (fp["material_fp"],),
+                "SELECT id FROM documents WHERE kind='真题' AND material_fp=?"
+                f"{sub_exam} ORDER BY id",
+                (fp["material_fp"],) + sub_args,
             ).fetchall():
                 if s["id"] in taken or s["id"] in out:
                     continue
@@ -3384,27 +3485,30 @@ def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
                     return
 
     big = (kaodian or "").split(" / ")[0].strip()
-    steps: list[tuple[str, tuple]] = []
+    steps: list[tuple[str, tuple, bool]] = []
     if big and module:
-        steps.append(("module=? AND kaodian LIKE ?", (module, big + "%")))
+        steps.append((f"{_eff_module_sql()}=? AND kaodian LIKE ?",
+                      (module, big + "%"), True))
     elif big:
-        steps.append(("kaodian LIKE ?", (big + "%",)))
+        steps.append(("kaodian LIKE ?", (big + "%",), False))
     if module:
-        steps.append(("module=?", (module,)))
-    steps.append(("1", ()))                       # 兜底：全库
+        steps.append((f"{_eff_module_sql()}=?", (module,), True))
+    if module != POLITICAL_THEORY:
+        steps.append(("1", (), False))            # 兜底：全库（政治理论除外）
 
     whole = module == "资料分析"
-    for where, args in steps:
+    for where, args, is_mod in steps:
         if need - len(out) <= 0:
             break
-        if whole and "module=?" in where:
+        if whole and is_mod:
             _pick_material(where, args)
         else:
             _pick_single(where, args)
     return out
 
 
-def count_paper_pool(module: str = "", kaodian: str = "", trap: bool = False) -> int:
+def count_paper_pool(module: str = "", kaodian: str = "", trap: bool = False,
+                     target: str = "", paper: str = "", year: str = "") -> int:
     """严格筛选命中的真题数（组卷页提示「题量不足」用，不抽题、不生成）。
 
     这是**上界**：资料分析同一篇材料的各小题都算 1 道可抽题。前端只用它判断
@@ -3415,22 +3519,32 @@ def count_paper_pool(module: str = "", kaodian: str = "", trap: bool = False) ->
     if trap:
         where.append("qid IN (SELECT qid FROM doubts WHERE status='confirmed')")
     if module:
-        where.append("module=?"); args.append(module)
+        frag, a = _module_where(module)
+        where.append(frag); args.extend(a)
     if kaodian:
         where.append("kaodian LIKE ?"); args.append(kaodian + "%")
+    names = _allowed_exam_names(conn, target, paper, year)
+    if names is not None and not names:
+        conn.close()
+        return 0
+    exam_sql, exam_args = _exam_in_clause(names)
+    args.extend(exam_args)
     try:
         row = conn.execute(
-            f"SELECT COUNT(*) c FROM documents WHERE {' AND '.join(where)}",
+            f"SELECT COUNT(*) c FROM documents WHERE {' AND '.join(where)}{exam_sql}",
             tuple(args)).fetchone()
         return int(row["c"] or 0)
     finally:
         conn.close()
 
 
-def random_paper(module: str = "", kaodian: str = "", n: int = 10, trap: bool = False) -> list[int]:
+def random_paper(module: str = "", kaodian: str = "", n: int = 10,
+                 trap: bool = False, target: str = "", paper: str = "",
+                 year: str = "") -> list[int]:
     """随机组卷：返回 doc_id 列表（真题）。
     资料分析按整篇材料抽取（同材料小题连续出现）。
-    trap=True：疑点陷阱题集——只抽疑点工作台「确认问题」的题，不足时补普通题。"""
+    trap=True：疑点陷阱题集——只抽疑点工作台「确认问题」的题，不足时补普通题。
+    target/paper/year 限定目标卷源范围（政治理论按有效模块单列）。"""
     conn = connect()
 
     if trap:
@@ -3452,22 +3566,30 @@ def random_paper(module: str = "", kaodian: str = "", n: int = 10, trap: bool = 
             mod_map = {
                 r["id"]: r["module"]
                 for r in conn.execute(
-                    f"SELECT id, module FROM documents WHERE id IN ({qs})", ids
+                    f"SELECT id, {_eff_module_sql()} module FROM documents "
+                    f"WHERE id IN ({qs})", ids
                 ).fetchall()
             }
-            order = {m: i for i, m in enumerate(MODULE_ORDER)}
+            order = {m: i for i, m in enumerate(MODULE_ORDER_FULL)}
             ids.sort(key=lambda x: (order.get(mod_map.get(x, ""), 99), x))
         conn.close()
         return ids[:n]
 
     where, args = ["kind='真题'"], []
     if module:
-        where.append("module=?"); args.append(module)
+        frag, a = _module_where(module)
+        where.append(frag); args.extend(a)
     if kaodian:
         # 考点按前缀匹配：归一前缀（如「逻辑判断 / 加强论证-补充论据」）可命中
         # 各种括号补充变体；大类混练传「逻辑判断 /」
         where.append("kaodian LIKE ?"); args.append(kaodian + "%")
-    sql_where = " AND ".join(where)
+    names = _allowed_exam_names(conn, target, paper, year)
+    if names is not None and not names:
+        conn.close()
+        return []
+    exam_sql, exam_args = _exam_in_clause(names)
+    sql_where = " AND ".join(where) + exam_sql
+    args_all = tuple(args) + exam_args
 
     # 资料分析：按材料指纹分组抽（n<5 时单题随机即可，无需整篇材料）
     if module in ("", "资料分析") and not kaodian and n >= 5:
@@ -3475,20 +3597,20 @@ def random_paper(module: str = "", kaodian: str = "", n: int = 10, trap: bool = 
         fp_rows = conn.execute(
             f"SELECT DISTINCT material_fp FROM documents WHERE {sql_where} "
             "AND module='资料分析' AND material_fp!='' ORDER BY RANDOM() LIMIT ?",
-            tuple(args) + (max(1, n // 5),),
+            args_all + (max(1, n // 5),),
         ).fetchall()
         ids: list[int] = []
         for r in fp_rows:
             sub = conn.execute(
                 f"SELECT id FROM documents WHERE {sql_where} AND material_fp=? ORDER BY id",
-                tuple(args) + (r["material_fp"],),
+                args_all + (r["material_fp"],),
             ).fetchall()
             ids.extend(s["id"] for s in sub)
         # 若指定模块就是资料分析，直接返回；材料不够整篇时按材料补齐
         if module == "资料分析":
             if len(ids) < n:
                 ids.extend(_supplement_paper_ids(
-                    conn, module, kaodian, n - len(ids), ids))
+                    conn, module, kaodian, n - len(ids), ids, names))
             conn.close()
             return ids[:n]
     else:
@@ -3499,24 +3621,26 @@ def random_paper(module: str = "", kaodian: str = "", n: int = 10, trap: bool = 
         f"SELECT id FROM documents WHERE {sql_where} "
         + ("AND material_fp='' " if module == "" else "")
         + "ORDER BY RANDOM() LIMIT ?",
-        tuple(args) + (n - len(ids),),
+        args_all + (n - len(ids),),
     ).fetchall()
     ids.extend(r["id"] for r in rows)
 
     # 题库凑不满：按「同考点大类 → 同模块 → 全库」补真题（全部来自题库）
     if len(ids) < n:
-        ids.extend(_supplement_paper_ids(conn, module, kaodian, n - len(ids), ids))
+        ids.extend(_supplement_paper_ids(
+            conn, module, kaodian, n - len(ids), ids, names))
 
-    # 按考试模块顺序排序（常识→言语→数量→判断→资料→综合）
+    # 按考试模块顺序排序（政治理论→常识→言语→数量→判断→资料→综合）
     if ids:
         qs = ",".join("?" * len(ids))
         mod_map = {
             r["id"]: r["module"]
             for r in conn.execute(
-                f"SELECT id, module FROM documents WHERE id IN ({qs})", ids
+                f"SELECT id, {_eff_module_sql()} module FROM documents "
+                f"WHERE id IN ({qs})", ids
             ).fetchall()
         }
-        order = {m: i for i, m in enumerate(MODULE_ORDER)}
+        order = {m: i for i, m in enumerate(MODULE_ORDER_FULL)}
         ids.sort(key=lambda x: (order.get(mod_map.get(x, ""), 99), x))
 
     conn.close()
@@ -3524,10 +3648,10 @@ def random_paper(module: str = "", kaodian: str = "", n: int = 10, trap: bool = 
 
 
 def kaodian_list() -> list[dict]:
-    """考点分布（真题），供组卷筛选。"""
+    """考点分布（真题），供组卷筛选（政治理论按有效模块单列）。"""
     conn = connect()
     rows = conn.execute(
-        "SELECT module, kaodian, COUNT(*) c FROM documents "
+        f"SELECT {_eff_module_sql()} module, kaodian, COUNT(*) c FROM documents "
         "WHERE kind='真题' AND kaodian!='' GROUP BY module, kaodian ORDER BY c DESC"
     ).fetchall()
     conn.close()
@@ -3541,9 +3665,10 @@ def kaodian_tree(module: str, top: int = 10) -> list[dict]:
     返回节点：{name, total, children:[{name, prefix(完整前缀，抽题用), n}]}。"""
     import re as _re
     conn = connect()
+    frag, margs = _module_where(module)
     rows = conn.execute(
-        "SELECT kaodian, COUNT(*) c FROM documents WHERE kind='真题' AND module=?"
-        " GROUP BY kaodian", (module,)).fetchall()
+        f"SELECT kaodian, COUNT(*) c FROM documents WHERE kind='真题' AND {frag}"
+        " GROUP BY kaodian", tuple(margs)).fetchall()
     conn.close()
     tree: dict[str, dict] = {}
     for r in rows:
@@ -3747,9 +3872,11 @@ def stats_overview(goal_questions: int = 0, goal_minutes: int = 0) -> dict:
     # 「先扫 answers 全表、再逐行回表查 documents」，2 万条作答实测 44ms，
     # 而固定顺序后只要 4~7ms。CROSS JOIN 在 SQLite 里就是「不许重排」的 JOIN。
     for r in conn.execute(
-        """SELECT d.module, SUM(a.correct IS NOT NULL) n, SUM(a.correct=1) ok
+        f"""SELECT {_eff_module_sql('d')} module, SUM(a.correct IS NOT NULL) n,
+                  SUM(a.correct=1) ok
            FROM documents d CROSS JOIN answers a ON a.doc_id=d.id
-           WHERE d.module!='' GROUP BY d.module HAVING n>=3 ORDER BY n DESC"""
+           WHERE d.module!='' GROUP BY {_eff_module_sql('d')}
+           HAVING n>=3 ORDER BY n DESC"""
     ):
         mod_stats.append({"module": r["module"], "n": r["n"],
                           "rate": round((r["ok"] or 0) / r["n"] * 100)})
@@ -3777,7 +3904,8 @@ def stats_overview(goal_questions: int = 0, goal_minutes: int = 0) -> dict:
     # `s.wrongs>0` 是「最后一次作答为错」的必要条件，先过滤掉大部分行。
     top_wrong = []
     for r in conn.execute(
-        """SELECT d.id, d.title, d.module, d.kaodian, s.wrongs, s.tries
+        f"""SELECT d.id, d.title, {_eff_module_sql('d')} module, d.kaodian,
+                  s.wrongs, s.tries
            FROM (SELECT doc_id, COUNT(*) tries, SUM(correct=0) wrongs, MAX(id) mid
                  FROM answers GROUP BY doc_id) s
            JOIN documents d ON d.id=s.doc_id
@@ -3864,7 +3992,7 @@ def answer_history(limit: int = 100, offset: int = 0) -> dict:
 
 # 各模块每题建议用时（秒），用于节奏诊断
 SUGGEST_SEC = {
-    "常识判断": 24, "言语理解与表达": 60, "言语理解": 60,
+    "政治理论": 24, "常识判断": 24, "言语理解与表达": 60, "言语理解": 60,
     "判断推理": 75, "资料分析": 45, "综合分析": 42, "数量关系": 24,
 }
 
@@ -3872,7 +4000,7 @@ SUGGEST_SEC = {
 def _period_module_stats(conn, start: float, end: float) -> tuple[list[dict], set]:
     """时间段内按模块聚合做题数据 + 学习日期集合。"""
     rows = conn.execute(
-        """SELECT d.module, a.correct, a.ms, a.created_at
+        f"""SELECT {_eff_module_sql('d')} module, a.correct, a.ms, a.created_at
            FROM answers a JOIN documents d ON d.id=a.doc_id
            WHERE a.created_at>=? AND a.created_at<? AND d.module!=''""",
         (start, end)).fetchall()
@@ -4511,17 +4639,30 @@ def delete_my_document(doc_id: int) -> bool:
         conn.close()
 
 
-# ---------------- F5 真实配比模考 ----------------
+# ---------------- F5 真实配比模考（EXAM-P0 版本化模板） ----------------
 
+def _template_name(target: str, paper: str, year: str) -> str:
+    t = exam_targets.target_info(target)
+    p = exam_targets.paper_info(target, paper)
+    if target == "shiye_c":
+        return "事业单位C类职测"
+    if t and p:
+        return f"{t['name']} · {p['short']} 行测（{year} 配比）"
+    return f"{t['name'] if t else target} 模拟组卷"
+
+
+# 兼容旧 key：guokao 改为 2026 副省级六模块配比（旧版仅五模块，缺政治理论）
 EXAM_TEMPLATES = {
     "guokao": {
-        "name": "国考行测（副省级）",
+        "name": "国考行测（副省级 · 2026 配比）",
+        "target": "guokao", "paper": "provincial", "year": "2026",
         "minutes": 120,
-        "parts": [("常识判断", 20), ("言语理解", 40), ("数量关系", 15),
-                  ("判断推理", 40), ("资料分析", 20)],
+        "parts": [("政治理论", 20), ("常识判断", 15), ("言语理解", 30),
+                  ("数量关系", 15), ("判断推理", 35), ("资料分析", 20)],
     },
     "shiye_c": {
         "name": "事业单位C类职测",
+        "target": "shiye_c", "paper": "c", "year": "2026",
         "minutes": 90,
         "parts": [("常识判断", 20), ("言语理解", 25), ("数量关系", 15),
                   ("判断推理", 30), ("综合分析", 10)],
@@ -4529,23 +4670,62 @@ EXAM_TEMPLATES = {
 }
 
 
-def template_paper(key: str) -> dict:
+def template_paper(key: str = "", target: str = "", paper: str = "",
+                   year: str = "") -> dict:
     """按真实配比抽题；某模块题量不足时整体等比缩减（F5.2）。
-    资料分析按整篇材料抽取。返回 {name, minutes, ids, lack[], scale}。"""
-    t = EXAM_TEMPLATES.get(key)
-    if not t:
+
+    - 传 target/paper/year 时使用 `exam_targets.template_for` 的版本化配比；
+    - 兼容旧 key（guokao / shiye_c）；
+    - 国考/内蒙古按目标卷源范围取题，政治理论按有效模块单列；
+    - 返回 `origin=mock`、`parts` 明细、`lack`、`scale` 与年度核对提示。
+    资料分析按整篇材料抽取。
+    """
+    target_year = ""
+    if target:
+        cfg = exam_targets.template_for(target, paper, year)
+        if not cfg.get("ok"):
+            return cfg
+        paper = cfg["paper"]
+        target_year = cfg.get("target_year", "")
+        name = _template_name(target, paper, cfg.get("year", ""))
+    elif key:
+        t = EXAM_TEMPLATES.get(key)
+        if not t:
+            return {"ok": False, "error": "未知模板"}
+        target = t.get("target", "")
+        paper = t.get("paper", "")
+        target_year = t.get("year", "")
+        cfg = {
+            "ok": True, "target": target, "paper": paper,
+            "year": t.get("year", ""), "target_year": target_year,
+            "minutes": t["minutes"], "parts": list(t["parts"]),
+            "rule_source": exam_targets.target_info(target).get("rule_source", "")
+            if exam_targets.target_info(target) else "",
+            "verified": True, "unverified": [], "note": "",
+        }
+        name = t["name"]
+    else:
         return {"ok": False, "error": "未知模板"}
+
+    parts = [(str(m), int(n)) for m, n in cfg["parts"]]
     conn = connect()
-    avail = {}
-    for mod, _ in t["parts"]:
+    # 国考/内蒙古按目标+年度+卷别限定题源；事业单位/拓展联考沿用全库口径
+    filter_target = target if target in ("guokao", "neimenggu") else ""
+    filter_paper = paper if filter_target == "guokao" else ""
+    filter_year = cfg.get("year", "") if filter_target else ""
+    names = _allowed_exam_names(conn, filter_target, filter_paper, filter_year)
+    exam_sql, exam_args = _exam_in_clause(names)
+    avail: dict[str, int] = {}
+    for mod, _ in parts:
+        frag, margs = _module_where(mod)
         avail[mod] = conn.execute(
-            "SELECT COUNT(*) c FROM documents WHERE kind='真题' AND module=?",
-            (mod,)).fetchone()["c"]
+            f"SELECT COUNT(*) c FROM documents WHERE kind='真题' AND {frag}{exam_sql}",
+            tuple(margs) + exam_args).fetchone()["c"]
     # 实际可抽总量 / 模板总量 统一算 scale，题量为 0 的模块按 0 计入
-    total_want = sum(n for _, n in t["parts"])
+    total_want = sum(n for _, n in parts)
     plan: dict[str, int] = {}
     lack = []
-    for mod, n in t["parts"]:
+    for mod, n in parts:
         plan[mod] = min(avail[mod], n)
         if avail[mod] == 0:
             lack.append(f"{mod}（题库暂无）")
@@ -4553,36 +4733,59 @@ def template_paper(key: str) -> dict:
             lack.append(f"{mod}（需{n}/有{avail[mod]}）")
     scale = sum(plan.values()) / total_want if total_want else 0
     ids: list[int] = []
-    for mod, n in t["parts"]:
+    for mod, n in parts:
         want = plan[mod]
         if want <= 0:
             continue
+        frag, margs = _module_where(mod)
         if mod == "资料分析":
-            # 按材料整篇抽
+            # 按材料整篇抽（同样受目标卷源范围约束）
             fps = conn.execute(
-                "SELECT DISTINCT material_fp FROM documents WHERE kind='真题' "
-                "AND module='资料分析' AND material_fp!='' ORDER BY RANDOM() LIMIT ?",
-                (max(1, want // 5),)).fetchall()
+                f"SELECT DISTINCT material_fp FROM documents WHERE kind='真题' "
+                f"AND {frag} AND material_fp!=''{exam_sql} ORDER BY RANDOM() LIMIT ?",
+                tuple(margs) + exam_args + (max(1, want // 5),)).fetchall()
             got: list[int] = []
             for r in fps:
                 sub = conn.execute(
-                    "SELECT id FROM documents WHERE kind='真题' AND material_fp=? "
-                    "ORDER BY id", (r["material_fp"],)).fetchall()
+                    f"SELECT id FROM documents WHERE kind='真题' AND material_fp=?"
+                    f"{exam_sql} ORDER BY id",
+                    (r["material_fp"],) + exam_args).fetchall()
                 got.extend(s["id"] for s in sub)
             ids.extend(got[:want])
         else:
             rows = conn.execute(
-                "SELECT id FROM documents WHERE kind='真题' AND module=? "
-                "ORDER BY RANDOM() LIMIT ?", (mod, want)).fetchall()
+                f"SELECT id FROM documents WHERE kind='真题' AND {frag}{exam_sql} "
+                "ORDER BY RANDOM() LIMIT ?",
+                tuple(margs) + exam_args + (want,)).fetchall()
             ids.extend(r["id"] for r in rows)
     conn.close()
-    if not ids:
-        return {"ok": False, "error": "题库中没有该模板可用的题目", "lack": lack}
-    return {
-        "ok": True, "name": t["name"],
-        "minutes": max(5, round(t["minutes"] * scale)),
-        "ids": ids, "lack": lack,
+    parts_detail = [
+        {"module": mod, "want": n, "avail": avail[mod], "planned": plan[mod]}
+        for mod, n in parts
+    ]
+    meta = {
+        "target": target, "paper": paper, "year": cfg.get("year", ""),
+        "target_year": target_year,
+        "rule_source": cfg.get("rule_source", ""),
+        "verified": bool(cfg.get("verified", True)),
+        "unverified": list(cfg.get("unverified", [])),
+        "note": cfg.get("note", ""),
+        "origin": "mock",
+        "source_label": "模拟组卷 · 题库真题按配比抽取",
+        "parts": parts_detail,
         "scale": round(scale, 3),
+        "lack": lack,
+    }
+    if not ids:
+        return {
+            "ok": False,
+            "error": "当前目标与年度暂无可用真题，已列出各模块缺口；可切换年度/目标或使用自定义训练",
+            "name": name, "ids": [], **meta,
+        }
+    return {
+        "ok": True, "name": name,
+        "minutes": max(5, round(cfg["minutes"] * scale)),
+        "ids": ids, **meta,
     }
 
 
@@ -5526,10 +5729,10 @@ def ability_radar() -> list[dict]:
     """
     conn = connect()
     rows = conn.execute(
-        """SELECT d.module m, SUM(a.correct IS NOT NULL) n,
+        f"""SELECT {_eff_module_sql('d')} m, SUM(a.correct IS NOT NULL) n,
                   SUM(CASE WHEN a.correct=1 THEN 1 ELSE 0 END) ok
            FROM answers a JOIN documents d ON d.id=a.doc_id
-           WHERE d.module!='' GROUP BY d.module""").fetchall()
+           WHERE d.module!='' GROUP BY {_eff_module_sql('d')}""").fetchall()
     stat = {r["m"]: (r["n"], r["ok"] or 0) for r in rows}
     _ensure_grade_score(conn)
     g = conn.execute(
@@ -5776,12 +5979,14 @@ def _exam_key(exam: str) -> str:
     return exam.replace("网友回忆版", "").rstrip("（）() ")
 
 
-def list_exams(limit: int = 600) -> list[dict]:
-    """可用真题套卷：同 exam 名 ≥15 题才算一套。
+def list_exams_filtered(limit: int = 600, target: str = "", year: str = "",
+                        paper: str = "", subject: str = "", status: str = "",
+                        q: str = "", offset: int = 0) -> dict:
+    """可用真题套卷（带目标/年度/卷别筛选，截断前过滤）。
 
-    导入整套真题后库内套卷有 590 套，原来的 LIMIT 60 会让下拉里只剩最新
-    60 套、其余卷既不能练也不能导出，这里放宽到 600（仍在同一查询里截断，
-    避免客户端拿到无限长的列表）。
+    - 同 exam 名 ≥15 题才算一套，先按 `_exam_key` 归并残片旧卷名；
+    - 目标/年度/卷别/科目/状态/关键词筛选全部在 limit 截断**之前**完成；
+    - 返回 `{items, total}`，total 为筛选后、截断前的总数。
     """
     conn = connect()
     rows = conn.execute(
@@ -5802,9 +6007,41 @@ def list_exams(limit: int = 600) -> list[dict]:
         kept.append(group[0])
         kept.extend(r for r in group[1:] if r["c"] * 2 > full)
 
-    kept.sort(key=lambda r: r["exam"], reverse=True)
-    return [{"exam": r["exam"], "c": r["c"], "is_ai": r["exam"].startswith("AI模拟")}
-            for r in kept[:limit]]
+    items = []
+    for r in kept:
+        meta = exam_targets.classify_exam(r["exam"], count=r["c"])
+        if not exam_targets.matches_filters(
+                meta, target=target, year=year, paper=paper,
+                subject=subject, status=status, q=q):
+            continue
+        item = dict(meta)
+        item["c"] = r["c"]
+        items.append(item)
+
+    items.sort(key=lambda x: x["exam"], reverse=True)
+    total = len(items)
+    off = max(0, int(offset or 0))
+    lim = max(0, int(limit or 0))
+    page = items[off:off + lim] if lim else items[off:]
+    return {"items": page, "total": total}
+
+
+def list_exams(limit: int = 600) -> list[dict]:
+    """可用真题套卷（兼容旧调用：返回列表）。"""
+    return list_exams_filtered(limit=limit)["items"]
+
+
+def exam_paper_meta(exam: str) -> dict:
+    """单套卷的元数据（年度/目标/卷别/状态/题量），供 /api/exam-paper 展示来源。"""
+    conn = connect()
+    row = conn.execute(
+        "SELECT COUNT(*) c FROM documents WHERE kind='真题' AND exam=?",
+        (exam,)).fetchone()
+    conn.close()
+    count = int(row["c"] or 0) if row else 0
+    meta = exam_targets.classify_exam(exam, count=count)
+    meta["c"] = count
+    return meta
 
 
 def exam_type_counts() -> dict:
@@ -5836,6 +6073,9 @@ def exam_type_counts() -> dict:
 
 
 MODULE_ORDER = ["常识判断", "言语理解", "数量关系", "判断推理", "资料分析", "综合分析"]
+# 展示/组卷排序用完整顺序：政治理论单列后排在常识判断之前（与真题卷题序一致）。
+# MODULE_ORDER 保持原五模块，供既有速查/雷达按原口径引用。
+MODULE_ORDER_FULL = ["政治理论"] + MODULE_ORDER
 
 # 源库把一份真题卷按科目拆成多个文件，同一模块可能来自两个文件：
 # 常识判断 = `01-政治理论` + `02-常识判断`，两个文件各自从「第 1 题」开始编号。
@@ -5851,17 +6091,18 @@ def exam_paper_ids(exam: str) -> list[int]:
     源库按科目分文件，题号是每科从 1 开始的，所以排序必须「先科目、再来源
     文件、最后题号」；早年只按 id 排，靠入库顺序碰巧对得上，一旦补录题就会插
     错位置。笔记带 `题号` / `来源科目` 字段后，同一科内严格按原卷顺序，缺题号
-    的老题仍退回 id 顺序。
+    的老题仍退回 id 顺序。政治理论按有效模块排在常识判断之前。
     """
     conn = connect()
     rows = conn.execute(
-        "SELECT id, module, data FROM documents WHERE kind='真题' AND exam=?",
+        f"SELECT id, {_eff_module_sql()} module, data FROM documents "
+        "WHERE kind='真题' AND exam=?",
         (exam,)).fetchall()
     conn.close()
 
     def sort_key(r) -> tuple:
         mod = r["module"]
-        mi = MODULE_ORDER.index(mod) if mod in MODULE_ORDER else len(MODULE_ORDER)
+        mi = MODULE_ORDER_FULL.index(mod) if mod in MODULE_ORDER_FULL else len(MODULE_ORDER_FULL)
         try:
             d = json.loads(r["data"] or "{}")
         except json.JSONDecodeError:

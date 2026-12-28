@@ -16,7 +16,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from app import accounts, ai, argument, attach, config, db, essay_rubric, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, variant, wordfill, xingce_notes, zy_notes
+from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, variant, wordfill, xingce_notes, zy_notes
 
 # 运行路径（Java 注入）
 _DB_PATH: Path = Path("")
@@ -62,6 +62,8 @@ _MOBILE_SETTINGS_DEFAULTS = {
     # G2 每日目标：题量 / 专注分钟（0 表示该项不设目标）
     "daily_goal_questions": 30,
     "daily_goal_minutes": 30,
+    # EXAM-P0 备考目标（与桌面 config.DEFAULTS 同口径，旧用户默认事业单位 C 类）
+    "exam_targets": exam_targets.default_targets(),
     # O1 多设备加密同步（WebDAV）——与桌面 config.DEFAULTS 同口径
     "sync_enabled": False,
     "sync_url": "",
@@ -88,6 +90,7 @@ def _mobile_load_settings() -> dict:
         except Exception:
             pass
     _normalize_mobile_model(s)
+    s["exam_targets"] = exam_targets.normalize_targets(s.get("exam_targets"))
     return s
 
 
@@ -980,7 +983,26 @@ class _Handler(BaseHTTPRequestHandler):
                 # G1 单题用时分析：与桌面端同构
                 self._json(db.time_analysis())
             elif path == "/api/exams":
-                self._json({"items": db.list_exams()})
+                try:
+                    _lim = int(q("limit", "600") or 600)
+                    _off = int(q("offset", "0") or 0)
+                except ValueError:
+                    _lim, _off = 600, 0
+                res = db.list_exams_filtered(
+                    limit=max(1, min(2000, _lim)), target=q("target"),
+                    year=q("year"), paper=q("paper"), subject=q("subject"),
+                    status=q("status"), q=q("q"), offset=max(0, _off))
+                res["filters"] = {"target": q("target"), "year": q("year"),
+                                  "paper": q("paper"), "subject": q("subject"),
+                                  "status": q("status"), "q": q("q")}
+                self._json(res)
+            elif path == "/api/exam-targets":
+                _st = _mobile_load_settings()
+                self._json({"catalog": exam_targets.catalog(),
+                            "current": _st.get("exam_targets")
+                            or exam_targets.default_targets()})
+            elif path == "/api/kaodian-list":
+                self._json({"items": db.kaodian_list()})
             elif path == "/api/kaodian-tree":
                 self._json({"items": db.kaodian_tree(q("module", "判断推理"))})
             elif path == "/api/mastery":
@@ -1353,30 +1375,51 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(accounts.logout())
             elif path == "/api/paper":
                 _pn = max(1, min(30, int(b.get("n", 10))))
+                _t, _p, _y = (b.get("target", ""), b.get("paper", ""),
+                              b.get("year", ""))
                 ids = db.random_paper(
-                    b.get("module", ""), b.get("kaodian", ""), _pn)
+                    b.get("module", ""), b.get("kaodian", ""), _pn,
+                    target=_t, paper=_p, year=_y)
                 # 与桌面 /api/paper 同构：题库凑不满时 db 层已按
                 # 「同考点大类 → 同模块 → 全库」补真题（不 AI 生成），
                 # 这里回传严格题池，前端可提示「补足了多少道」。
                 self._json({"ids": ids, "requested": _pn, "returned": len(ids),
                             "strict_pool": db.count_paper_pool(
-                                b.get("module", ""), b.get("kaodian", ""))})
+                                b.get("module", ""), b.get("kaodian", ""),
+                                target=_t, paper=_p, year=_y)})
             elif path == "/api/paper/adaptive":
                 ids = db.adaptive_paper(
                     b.get("module", ""), max(1, min(30, int(b.get("n", 15)))),
-                    b.get("kaodian", ""))
+                    b.get("kaodian", ""), target=b.get("target", ""),
+                    paper=b.get("paper", ""), year=b.get("year", ""))
                 self._json({"ids": ids})
             elif path == "/api/paper/sequential":
                 ids = db.sequential_paper(
                     b.get("module", ""), b.get("kaodian", ""),
-                    max(1, min(50, int(b.get("n", 10)))))
+                    max(1, min(50, int(b.get("n", 10)))),
+                    target=b.get("target", ""), paper=b.get("paper", ""),
+                    year=b.get("year", ""))
                 self._json({"ids": ids})
             elif path == "/api/exam-paper":
                 exam = str(b.get("exam", ""))
                 ids = db.exam_paper_ids(exam)
                 n = len(ids)
-                minutes = max(10, round(n * 0.89)) if n else 0
-                self._json({"ids": ids, "minutes": minutes, "name": exam})
+                meta = db.exam_paper_meta(exam)
+                if meta.get("target") in ("guokao", "neimenggu") and meta.get("subject") == "行测":
+                    minutes = 120 if n else 0
+                else:
+                    minutes = max(10, round(n * 0.89)) if n else 0
+                self._json({"ids": ids, "minutes": minutes, "name": exam,
+                            "origin": "paper", "source_label": "原卷 · 真题套卷",
+                            **meta})
+            elif path == "/api/exam-template":
+                if b.get("target"):
+                    res = db.template_paper(target=str(b.get("target", "")),
+                                            paper=str(b.get("paper", "")),
+                                            year=str(b.get("year", "")))
+                else:
+                    res = db.template_paper(key=str(b.get("key", "guokao")))
+                self._json(res)
             elif path == "/api/docs/batch":
                 self._json({"items": db.get_docs_batch(b.get("ids", []))})
             elif path == "/api/answer":
@@ -1631,6 +1674,8 @@ class _Handler(BaseHTTPRequestHandler):
                 patch.update(config.goal_patch(b))
                 # AI 深度思考开关（与桌面同口径）
                 patch.update(config.thinking_patch(b))
+                # EXAM-P0 备考目标（与桌面同口径）
+                patch.update(config.exam_targets_patch(b))
                 _mobile_save_settings(patch)
                 self._json({"ok": True})
             elif path == "/api/settings/test":

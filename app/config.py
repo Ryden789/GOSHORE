@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 # logging_setup 只依赖标准库，不会反向 import 本模块，不存在循环导入
+from . import exam_targets
 from .logging_setup import get_logger
 
 _log = get_logger(__name__)
@@ -118,6 +119,8 @@ DEFAULTS = {
     # G2 每日目标：题量 / 专注分钟（0 表示该项不设目标）
     "daily_goal_questions": 30,
     "daily_goal_minutes": 30,
+    # EXAM-P0：备考目标（主攻/同时准备/卷别/目标年度），旧用户默认事业单位 C 类
+    "exam_targets": exam_targets.default_targets(),
     # O1 多设备加密同步（WebDAV）：开关 / 地址 / 账号 / 远端路径 / 仅 Wi-Fi
     "sync_enabled": False,
     "sync_url": "",
@@ -259,6 +262,16 @@ def thinking_patch(raw: dict) -> dict:
         if b is not None:
             out["ai_thinking"] = b
     return out
+
+
+def exam_targets_patch(raw: dict) -> dict:
+    """EXAM-P0 备考目标：只接受 dict，归一化后写入设置（非法/缺失丢弃）。"""
+    if not isinstance(raw, dict) or "exam_targets" not in raw:
+        return {}
+    val = raw.get("exam_targets")
+    if not isinstance(val, dict):
+        return {}
+    return {"exam_targets": exam_targets.normalize_targets(val)}
 
 
 def reminder_patch(raw: dict) -> dict:
@@ -463,6 +476,8 @@ def load_settings() -> dict:
             # 静默吞掉会让「我改的设置怎么没了」变成无法排查的问题。
             _log.warning("设置文件读取失败，改用默认值：%s", e)
     _normalize_model_names(s)
+    # EXAM-P0：旧设置无 exam_targets 或字段不全时补齐默认值（事业单位 C 类）
+    s["exam_targets"] = exam_targets.normalize_targets(s.get("exam_targets"))
     dirty = False
     for plain, enc_field in _SECRET_FIELDS.items():
         s[plain] = _plain_of(disk, plain)
@@ -524,6 +539,7 @@ def _save_settings_locked(patch: dict) -> dict:
             s.pop(enc_field, None)
     s.update(patch)
     _normalize_model_names(s)
+    s["exam_targets"] = exam_targets.normalize_targets(s.get("exam_targets"))
     if _dpapi_available():
         for field in _SECRET_FIELDS:      # 明文绝不落盘
             s[field] = ""
