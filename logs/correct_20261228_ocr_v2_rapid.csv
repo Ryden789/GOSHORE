@@ -1,0 +1,3 @@
+sample_id,line,start,end,raw,suggest,rule,basis,confidence,correct
+e11,4,4,10,高卡质量发展,高质量发展,L2,词表邻词：高质量发展,0.86,yes
+e14,9,5,10,文华化自信,文化自信,L2,词表邻词：文化自信,0.86,yes

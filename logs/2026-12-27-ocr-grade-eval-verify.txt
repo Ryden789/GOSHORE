@@ -195,3 +195,34 @@ OGE-005 回归：
 - python tools/check_content.py --db assets/content-sample.db --strict：退出 0（240 道，严重 0，提示 14）
 - python scripts/eval_ai.py --min-score 95：38/38，100.00 分
 - python tools/check_license_guard.py：通过
+
+§9 OCR-002 申论 OCR 词表与纠错工具（2026-12-28）
+--------------------------------------------
+实现：tools/ocr_toolkit/corrector.py 四层规则（L1 精确保护/L2 首字相同+编辑距离1/L3 形近字/L4 低置信标记），
+      只建议不替换、默认不改原文、不引用 labels；glossary_shenlun.txt 157 条；confusable_zh.txt 156 组；
+      run_correct.py 单文本 JSON/CSV 与批量评测；tests/test_ocr_corrector.py 11 条单测。
+初版批量（rapid v2 20 份）：字准确率 99.51%→99.53%，changes 4，误替换 2（e11 以人民为中草心、e13 共建共治共误享：
+  涂改插入字落在词末前，整窗替换重复末字导致编辑距离未降）。
+加保守约束（末尾替换且下一字已是目标末字跳过；少一字窗口且目标末字隔一个插入字跳过；L3 与邻字重复跳过）后：
+命令：python tools/ocr_toolkit/run_correct.py --eval-dir data/ocr_eval --engine rapid --out-csv logs/correct_20261228_ocr_v2_rapid.csv --report-json logs/eval_20261228_ocr_v2_rapid_corrected.json --report-md logs/eval_20261228_ocr_v2_rapid_corrected.md
+结果：20/20；字准确率 99.51%→99.53%（+0.02pp）；CER 0.49%→0.47%；需人工修改 55→53；changes 2（均正确），误替换 0；
+      平均纠错耗时 4.3 ms/份；A3（≥1.5pp 且误替换=0）未达标（合成 v2 基线 CER 仅 0.49%，理论上限<1.5pp，待真实样本）。
+changes 明细：e11 L4 [4:10] 高卡质量发展→高质量发展（L2）；e14 L9 [5:10] 文华化自信→文化自信（L2）。
+OCR-002 回归：
+- python -m pytest tests -q：1543 passed, 1 warning in 84.39s（新增 11 条测试）
+- python -m ruff check .：All checks passed
+- python scripts/e2e_mobile.py：通过
+- python tools/check_content.py --db assets/content-sample.db --strict：退出 0（240 道，严重 0，提示 14）
+- python scripts/eval_ai.py --min-score 95：38/38，100.00 分
+- python tools/check_license_guard.py：通过
+
+§10 剩余阻塞项复查（2026-12-28）
+--------------------------------------------
+- Android 模拟器：AVD goshor34/goshor_clean 存在；emulator -accel-check 报
+  “Android Emulator hypervisor driver is not installed on this machine”（accel: 6）；
+  adb 无真机设备；以 -accel off 软件模式启动 goshor_clean（复制到 .tmp/avd 规避锁权限）后，
+  设备长期 offline，qemu 进程 CPU 停在 0.39s 不再增长，无法完成启动；未能执行升级/拍照/选图/取消验证。
+- 远端 CI：本机无 gh，环境变量 GH_TOKEN/GITHUB_TOKEN 均未设置；无法触发 GitHub Actions 实跑，保留静态断言通过结论。
+- 真实样本：data/ocr_eval 仍仅合成 v1/v2；附件目录无新增真实手写照片；真实 20 份多书写者样本与逐字金标仍缺，
+  生产视觉 OCR 真实照片定性冒烟未复测；词表纠错 A3 需真实样本；人工参考阅卷专家化仍需专家参与。
+- 本轮独立可处理项已推进：OGE-004 固定要点缓存、OGE-005 生产视觉 OCR 合成评测、OCR-002 词表纠错工具。
