@@ -160,7 +160,7 @@ def run_engine(engine: str, samples: list[dict], top_confusions: int = 20,
     return {
         "engine": engine,
         "label": ocr_engine.engine_label(engine),
-        "version": ocr_engine.package_version("rapidocr" if engine == "rapid" else "paddleocr"),
+        "version": ocr_engine.engine_version(engine),
         "status": status,
         "error": failed_error,
         "init_ms": ocr_engine.init_elapsed_ms(engine),

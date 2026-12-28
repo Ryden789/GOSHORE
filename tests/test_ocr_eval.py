@@ -156,3 +156,34 @@ def test_unknown_engine_returns_missing_status():
     res = ocr_engine.recognize("not-exist.jpg", "not-an-engine")
     assert res.status == ocr_engine.STATUS_MISSING
     assert "不支持的引擎" in res.error
+
+
+def test_deepseek_engine_wrapper_uses_production_ocr(tmp_path: Path, monkeypatch):
+    from app import config, ocr
+
+    img = tmp_path / "sample.jpg"
+    img.write_bytes(b"fake-jpeg")
+    seen = {}
+
+    monkeypatch.setattr(config, "load_settings", lambda: {
+        "deepseek_api_key": "test-key", "deepseek_model": "fake-vision"})
+    monkeypatch.setattr(config, "vision_model", lambda s=None: "fake-vision")
+
+    async def fake_recognize(data_url, settings, mode="general"):
+        seen.update(data_url=data_url, settings=settings, mode=mode)
+        return {"text": "第一行\n第二行", "chars": 6, "mode": mode}
+
+    monkeypatch.setattr(ocr, "recognize", fake_recognize)
+    ocr_engine._ENGINES.pop("deepseek", None)
+    ocr_engine._INIT_ERRORS.pop("deepseek", None)
+    try:
+        res = ocr_engine.recognize(str(img), "deepseek")
+    finally:
+        ocr_engine._ENGINES.pop("deepseek", None)
+        ocr_engine._INIT_ERRORS.pop("deepseek", None)
+    assert res.status == ocr_engine.STATUS_OK
+    assert res.text == "第一行\n第二行" and res.lines == ["第一行", "第二行"]
+    assert res.engine == "deepseek-vision"
+    assert seen["mode"] == "essay"
+    assert seen["data_url"].startswith("data:image/jpeg;base64,")
+    assert seen["settings"]["deepseek_api_key"] == "test-key"

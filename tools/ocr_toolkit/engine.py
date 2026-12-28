@@ -7,14 +7,18 @@
 """
 from __future__ import annotations
 
+import asyncio
+import base64
 import contextlib
 import importlib
 import importlib.metadata as md
 import io
+import os
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
-SUPPORTED = ("rapid", "paddle")
+SUPPORTED = ("rapid", "paddle", "deepseek")
 STATUS_OK = "OK"
 STATUS_MISSING = "ENGINE_MISSING"
 STATUS_FAILED = "INIT_FAILED"
@@ -51,7 +55,23 @@ def engine_label(engine: str) -> str:
         return f"rapidocr:{package_version('rapidocr')}"
     if engine == "paddle":
         return f"paddleocr:{package_version('paddleocr')}"
+    if engine == "deepseek":
+        return "deepseek-vision"
     return engine
+
+
+def engine_version(engine: str) -> str:
+    if engine == "rapid":
+        return package_version("rapidocr")
+    if engine == "paddle":
+        return package_version("paddleocr")
+    if engine == "deepseek":
+        try:
+            from app import config
+            return str(config.vision_model(config.load_settings()))
+        except Exception:  # noqa: BLE001
+            return "unknown"
+    return "unknown"
 
 
 def _init_rapid():
@@ -72,10 +92,24 @@ def _init_paddle():
     )
 
 
-_INITIALIZERS = {"rapid": _init_rapid, "paddle": _init_paddle}
+def _init_deepseek():
+    from app import config
+
+    settings = dict(config.load_settings() or {})
+    if not str(settings.get("deepseek_api_key") or "").strip():
+        env_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not env_key:
+            raise RuntimeError(
+                "未配置 DeepSeek API Key（请到设置填写或设置环境变量 DEEPSEEK_API_KEY）")
+        settings["deepseek_api_key"] = env_key
+    return {"settings": settings, "model": config.vision_model(settings)}
+
+
+_INITIALIZERS = {"rapid": _init_rapid, "paddle": _init_paddle, "deepseek": _init_deepseek}
 _INSTALL_HINT = {
     "rapid": "pip install rapidocr onnxruntime",
     "paddle": "pip install paddleocr paddlepaddle",
+    "deepseek": "配置 DeepSeek API Key 或环境变量 DEEPSEEK_API_KEY",
 }
 
 
@@ -143,7 +177,20 @@ def _run_paddle(inst, image_path: str) -> tuple[list[str], list[float]]:
     return lines, scores
 
 
-_RUNNERS = {"rapid": _run_rapid, "paddle": _run_paddle}
+def _run_deepseek(inst, image_path: str) -> tuple[list[str], list[float]]:
+    from app import ocr
+
+    p = Path(image_path)
+    suffix = p.suffix.lower()
+    mime = "image/png" if suffix == ".png" else "image/webp" if suffix == ".webp" else "image/jpeg"
+    data_url = f"data:{mime};base64," + base64.b64encode(p.read_bytes()).decode("ascii")
+    res = asyncio.run(ocr.recognize(data_url, inst["settings"], "essay"))
+    text = str(res.get("text", ""))
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return lines, []
+
+
+_RUNNERS = {"rapid": _run_rapid, "paddle": _run_paddle, "deepseek": _run_deepseek}
 
 
 def recognize(image_path: str, engine: str = "rapid") -> OcrResult:
