@@ -123,7 +123,7 @@ def _cols(conn, table) -> set[str]:
 def test_v14_reaches_latest_version(v13):
     db._migrate(v13)
     row = v13.execute("SELECT value FROM _meta WHERE key='schema_version'").fetchone()
-    assert int(row["value"]) == db.SCHEMA_VERSION == 14
+    assert int(row["value"]) == db.SCHEMA_VERSION >= 14
 
 
 def test_v14_adds_qid_column_to_every_shadow_table(v13):
@@ -377,8 +377,9 @@ def test_v14_in_split_mode_backfills_both_files(split_v13):
         assert u.execute("SELECT qid FROM marks WHERE doc_id=1").fetchone()[0] == qids[1]
         assert u.execute(
             "SELECT qid FROM review_plan WHERE doc_id=2").fetchone()[0] == qids[2]
-        assert u.execute(
-            "SELECT value FROM _meta WHERE key='schema_version'").fetchone()[0] == "14"
+        assert (u.execute(
+            "SELECT value FROM _meta WHERE key='schema_version'").fetchone()[0]
+            == str(db.SCHEMA_VERSION))
         assert u.execute(
             "SELECT value FROM _meta WHERE key='qid_index_mode'").fetchone()[0] == "unique"
     finally:

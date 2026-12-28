@@ -1028,8 +1028,8 @@ function draftScope(examMode) { return examMode ? "exam" : "normal"; }
 
 /** 把运行期 answers/marked 序列化成草稿 state（纯函数）。
     `correct` 只在**已判分**时写入：考场模式交卷前是 undefined，还原时据此区分「已判 / 未判」。 */
-function draftStateOf(answers, marked, cur, deadline) {
-  return {
+function draftStateOf(answers, marked, cur, deadline, meta) {
+  const out = {
     cur: cur | 0,
     deadline: deadline || 0,
     answers: (answers || []).map((a, i) => {
@@ -1042,7 +1042,43 @@ function draftStateOf(answers, marked, cur, deadline) {
       return o;
     }),
   };
+  // EXAM-P0-002：开卷快照元信息（exam/session_id/reservation）随草稿持久化，
+  // 续做时沿用同一开卷会话，避免重新开卷或丢失留卷版本。
+  if (meta && typeof meta === "object") {
+    Object.keys(meta).forEach(k => { if (meta[k] !== undefined) out[k] = meta[k]; });
+  }
+  return out;
 }
+
+/** 首答报告四组统计（桌面/移动共用）。空分母明确显示「暂无可判分记录」。 */
+function firstAnswerReportHtml(report) {
+  if (!report || !report.overall) return "";
+  const row = (g, strong) => {
+    const rate = g.judged ? `${Math.round((g.rate || 0) * 10) / 10}%` : "暂无可判分记录";
+    const cls = strong ? ' style="font-weight:700"' : "";
+    return `<tr${cls}>
+      <td style="padding:5px 8px;border-top:1px solid var(--line)">${esc(g.label || g.key)}</td>
+      <td style="padding:5px 8px;border-top:1px solid var(--line);text-align:center">${g.ok}</td>
+      <td style="padding:5px 8px;border-top:1px solid var(--line);text-align:center">${g.wrong}</td>
+      <td style="padding:5px 8px;border-top:1px solid var(--line);text-align:center">${g.blank}</td>
+      <td style="padding:5px 8px;border-top:1px solid var(--line);text-align:center">${g.ungraded}</td>
+      <td style="padding:5px 8px;border-top:1px solid var(--line);text-align:center">${g.judged}</td>
+      <td style="padding:5px 8px;border-top:1px solid var(--line);text-align:center">${rate}</td>
+    </tr>`;
+  };
+  const groups = (report.groups || []).map(g => row(g, false)).join("");
+  return `<div class="first-answer-report" style="text-align:left;margin-top:14px;padding:12px;border:1px solid var(--line);border-radius:10px">
+    <h4 style="margin:0 0 6px;font-size:calc(14px * var(--fs))">首答报告 <span style="font-size:calc(12px * var(--fs));color:var(--ink-3)">全卷已判分 ${report.overall.ok}/${report.overall.judged}${report.overall.judged ? ` · ${report.overall.rate}%` : " · 暂无可判分记录"}</span></h4>
+    <div style="font-size:calc(12px * var(--fs));color:var(--ink-3);margin-bottom:6px">独立首答 ${(report.groups || []).filter(g => g.key === "first").map(g => `${g.ok}/${g.judged}`)[0] || "0/0"} · 统计口径：答对/答错/未答/待补</div>
+    <table style="width:100%;border-collapse:collapse;font-size:calc(12.5px * var(--fs))">
+      <tr style="color:var(--ink-3)"><th align="left" style="padding:4px 8px">题组</th><th>答对</th><th>答错</th><th>未答</th><th>待补</th><th>已判分</th><th>正确率</th></tr>
+      ${groups}
+      ${row(report.overall, true)}
+    </table>
+    ${report.legacy ? `<div style="font-size:calc(12px * var(--fs));color:var(--amber);margin-top:6px">${esc(report.note || "旧草稿缺少可靠开卷快照，相关题位归「历史记录有限」")}</div>` : ""}
+  </div>`;
+}
+const FirstAnswerReport = { html: firstAnswerReportHtml };
 
 /** 草稿 item → 运行期 answer（null = 未作答）。纯函数，脏数据一律当未作答。 */
 function draftItemToAnswer(it) {

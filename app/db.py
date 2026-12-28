@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import uuid
 from datetime import date as _date
 from pathlib import Path
 
@@ -349,7 +350,7 @@ SCHEMA = SHARED_SCHEMA + PERSONAL_SCHEMA
 _QID_OF_DOC = "(SELECT qid FROM documents WHERE id=?)"
 
 # 当前 schema 版本号（每次新增迁移步骤时 +1）
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 # ---------------- 桌面端「题库 / 个人库」拆分模式 ----------------
@@ -679,7 +680,7 @@ def snapshot_to(dest: Path | str) -> None:
 
 # 个人库最新 schema 版本，必须与 `_migrate()` 最后一步写入的值一致
 # （tests/test_personal_db_init.py::test_schema_version_constant_matches_migrate 守住）。
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 _personal_init_locks: dict[str, threading.Lock] = {}
 _personal_init_guard = threading.Lock()
@@ -1530,6 +1531,64 @@ def _migrate(conn: sqlite3.Connection) -> None:
         )
         conn.commit()
 
+    if v < 15:
+        # v15: EXAM-P0-002 个人留卷（exam_reservations）、开卷快照与交卷会话
+        # （exam_sessions / exam_session_results）。全部是个人数据表，天然按账号/分库隔离。
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS exam_reservations(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                res_id TEXT NOT NULL UNIQUE,
+                exam TEXT NOT NULL,
+                exam_key TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1,
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at REAL DEFAULT 0,
+                updated_at REAL DEFAULT 0,
+                released_at REAL DEFAULT 0,
+                qids_json TEXT NOT NULL DEFAULT '[]',
+                fps_json TEXT NOT NULL DEFAULT '[]',
+                doc_ids_json TEXT NOT NULL DEFAULT '[]',
+                content_sig TEXT NOT NULL DEFAULT '',
+                meta_json TEXT NOT NULL DEFAULT '{}')"""
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_res_active_exam"
+            " ON exam_reservations(exam) WHERE active=1"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_res_exam ON exam_reservations(exam)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS exam_sessions(
+                session_id TEXT PRIMARY KEY,
+                exam TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                opened_at REAL DEFAULT 0,
+                reservation_id TEXT NOT NULL DEFAULT '',
+                reservation_exam TEXT NOT NULL DEFAULT '',
+                reservation_version INTEGER NOT NULL DEFAULT 0,
+                legacy INTEGER NOT NULL DEFAULT 0,
+                categories_json TEXT NOT NULL DEFAULT '{}',
+                items_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'open',
+                settled_at REAL DEFAULT 0,
+                result_json TEXT NOT NULL DEFAULT '')"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS exam_session_results(
+                session_id TEXT NOT NULL,
+                doc_id INTEGER NOT NULL,
+                answer_id INTEGER DEFAULT 0,
+                correct INTEGER,
+                created_at REAL DEFAULT 0,
+                PRIMARY KEY(session_id, doc_id))"""
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','15')"
+        )
+        conn.commit()
+
 
 def _ensure_personal_columns(conn: sqlite3.Connection) -> None:
     """个人表的列补丁（旧库可能缺列，CREATE IF NOT EXISTS 不会加列）。"""
@@ -1906,6 +1965,21 @@ def _rows(conn: sqlite3.Connection, sql: str, args: tuple, limit: int, offset: i
     return [dict(r) for r in rows], total
 
 
+def _reserved_ids_for(conn, ids: list[int]) -> set[int]:
+    """一次查询判断若干 doc_id 是否受有效留卷保护。"""
+    clean = [int(i) for i in ids if str(i).isdigit()]
+    if not clean:
+        return set()
+    protected_sql, protect_args = reservation_protected_sql(conn)
+    if not protected_sql:
+        return set()
+    ph = ",".join("?" * len(clean))
+    rows = conn.execute(
+        f"SELECT id FROM documents WHERE id IN ({ph}){protected_sql}",
+        tuple(clean) + protect_args).fetchall()
+    return {int(r["id"]) for r in rows}
+
+
 def search_docs(
     q: str = "",
     kind: str = "",
@@ -1954,6 +2028,9 @@ def search_docs(
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY year DESC, id"
     rows, total = _rows(conn, sql, tuple(args), page_size, (page - 1) * page_size)
+    hit = _reserved_ids_for(conn, [int(r["id"]) for r in rows])
+    for r in rows:
+        r["reserved"] = int(r["id"]) in hit
     conn.close()
     return rows, total
 
@@ -2010,6 +2087,17 @@ def get_doc(doc_id: int) -> dict | None:
         (doc_id,),
     ).fetchone()
     d["last_answer"] = dict(last) if last else None
+    d["reserved"] = int(doc_id) in _reserved_ids_for(conn, [int(doc_id)])
+    d["reserved_exams"] = []
+    if d["reserved"]:
+        try:
+            for rr in conn.execute(
+                    "SELECT * FROM exam_reservations WHERE active=1").fetchall():
+                cur_exam, _ = _reservation_resolve_exam(conn, rr)
+                d["reserved_exams"].append(cur_exam or rr["exam"])
+            d["reserved_exams"] = sorted(set(d["reserved_exams"]))
+        except sqlite3.Error:
+            d["reserved_exams"] = []
 
     # 资料分析：找同材料的其他小题
     d["material_group"] = []
@@ -3177,10 +3265,12 @@ def adaptive_pool(module: str = "", kaodian: str = "", target: str = "",
             return []
         exam_sql, exam_args = _exam_in_clause(names, "d.exam")
         args.extend(exam_args)
+        protect_sql, protect_args = reservation_protect_sql(conn, "d")
+        args.extend(protect_args)
         rows = conn.execute(
             f"""SELECT d.id AS id, COALESCE(m.score, ?) AS score
                 FROM documents d LEFT JOIN mastery m ON m.doc_id={_progress_key_sql('mastery')}
-                WHERE {' AND '.join(where)}{exam_sql}""",
+                WHERE {' AND '.join(where)}{exam_sql}{protect_sql}""",
             args,
         ).fetchall()
     finally:
@@ -3417,8 +3507,10 @@ def sequential_paper(module: str = "", kaodian: str = "", n: int = 10,
         return []
     exam_sql, exam_args = _exam_in_clause(names)
     args.extend(exam_args)
+    protect_sql, protect_args = reservation_protect_sql(conn)
+    args.extend(protect_args)
     rows = conn.execute(
-        f"SELECT id FROM documents WHERE {' AND '.join(where)}{exam_sql} "
+        f"SELECT id FROM documents WHERE {' AND '.join(where)}{exam_sql}{protect_sql} "
         "ORDER BY id LIMIT ?",
         tuple(args) + (max(1, min(50, n)),),
     ).fetchall()
@@ -3443,6 +3535,7 @@ def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
     if exam_names is not None and not exam_names:
         return out
     exam_sql, exam_args = _exam_in_clause(exam_names)
+    protect_sql, protect_args = reservation_protect_sql(conn)
 
     def _take(where: str, args: tuple, limit: int) -> list[int]:
         if limit <= 0:
@@ -3451,8 +3544,8 @@ def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
         excl = f" AND id NOT IN ({','.join('?' * len(cur))})" if cur else ""
         rows = conn.execute(
             f"SELECT id FROM documents WHERE kind='真题' AND {where}"
-            f"{exam_sql}{excl} ORDER BY RANDOM() LIMIT ?",
-            tuple(args) + exam_args + tuple(cur) + (limit,),
+            f"{exam_sql}{protect_sql}{excl} ORDER BY RANDOM() LIMIT ?",
+            tuple(args) + exam_args + protect_args + tuple(cur) + (limit,),
         ).fetchall()
         return [r["id"] for r in rows]
 
@@ -3466,17 +3559,17 @@ def _supplement_paper_ids(conn, module: str, kaodian: str, need: int,
             excl = f" AND id NOT IN ({','.join('?' * len(cur))})" if cur else ""
             fp = conn.execute(
                 "SELECT DISTINCT material_fp FROM documents WHERE kind='真题'"
-                f" AND material_fp!='' AND {where}{exam_sql}{excl}"
+                f" AND material_fp!='' AND {where}{exam_sql}{protect_sql}{excl}"
                 " ORDER BY RANDOM() LIMIT 1",
-                tuple(args) + exam_args + tuple(cur),
+                tuple(args) + exam_args + protect_args + tuple(cur),
             ).fetchone()
             if not fp:
                 return
             sub_exam, sub_args = _exam_in_clause(exam_names)
             for s in conn.execute(
                 "SELECT id FROM documents WHERE kind='真题' AND material_fp=?"
-                f"{sub_exam} ORDER BY id",
-                (fp["material_fp"],) + sub_args,
+                f"{sub_exam}{protect_sql} ORDER BY id",
+                (fp["material_fp"],) + sub_args + protect_args,
             ).fetchall():
                 if s["id"] in taken or s["id"] in out:
                     continue
@@ -3529,9 +3622,11 @@ def count_paper_pool(module: str = "", kaodian: str = "", trap: bool = False,
         return 0
     exam_sql, exam_args = _exam_in_clause(names)
     args.extend(exam_args)
+    protect_sql, protect_args = reservation_protect_sql(conn)
+    args.extend(protect_args)
     try:
         row = conn.execute(
-            f"SELECT COUNT(*) c FROM documents WHERE {' AND '.join(where)}{exam_sql}",
+            f"SELECT COUNT(*) c FROM documents WHERE {' AND '.join(where)}{exam_sql}{protect_sql}",
             tuple(args)).fetchone()
         return int(row["c"] or 0)
     finally:
@@ -3587,6 +3682,10 @@ def random_paper(module: str = "", kaodian: str = "", n: int = 10,
     if names is not None and not names:
         conn.close()
         return []
+    protect_sql, protect_args = reservation_protect_sql(conn)
+    if protect_sql:
+        where.append(protect_sql[5:])   # 去掉开头的 " AND "，作为独立条件加入
+        args.extend(protect_args)
     exam_sql, exam_args = _exam_in_clause(names)
     sql_where = " AND ".join(where) + exam_sql
     args_all = tuple(args) + exam_args
@@ -4715,12 +4814,20 @@ def template_paper(key: str = "", target: str = "", paper: str = "",
     filter_year = cfg.get("year", "") if filter_target else ""
     names = _allowed_exam_names(conn, filter_target, filter_paper, filter_year)
     exam_sql, exam_args = _exam_in_clause(names)
+    protect_sql, protect_args = reservation_protect_sql(conn)
     avail: dict[str, int] = {}
+    excluded: dict[str, int] = {}
     for mod, _ in parts:
         frag, margs = _module_where(mod)
-        avail[mod] = conn.execute(
+        base_args = tuple(margs) + exam_args
+        raw = int(conn.execute(
             f"SELECT COUNT(*) c FROM documents WHERE kind='真题' AND {frag}{exam_sql}",
-            tuple(margs) + exam_args).fetchone()["c"]
+            base_args).fetchone()["c"] or 0)
+        left = int(conn.execute(
+            f"SELECT COUNT(*) c FROM documents WHERE kind='真题' AND {frag}{exam_sql}{protect_sql}",
+            base_args + protect_args).fetchone()["c"] or 0)
+        avail[mod] = left
+        excluded[mod] = max(0, raw - left)
     # 实际可抽总量 / 模板总量 统一算 scale，题量为 0 的模块按 0 计入
     total_want = sum(n for _, n in parts)
     plan: dict[str, int] = {}
@@ -4728,9 +4835,15 @@ def template_paper(key: str = "", target: str = "", paper: str = "",
     for mod, n in parts:
         plan[mod] = min(avail[mod], n)
         if avail[mod] == 0:
-            lack.append(f"{mod}（题库暂无）")
+            msg = f"{mod}（题库暂无）"
+            if excluded[mod]:
+                msg = f"{mod}（题库暂无，留卷排除 {excluded[mod]}）"
+            lack.append(msg)
         elif avail[mod] < n:
-            lack.append(f"{mod}（需{n}/有{avail[mod]}）")
+            msg = f"{mod}（需{n}/有{avail[mod]}）"
+            if excluded[mod]:
+                msg = f"{mod}（需{n}/有{avail[mod]}，留卷排除 {excluded[mod]}）"
+            lack.append(msg)
     scale = sum(plan.values()) / total_want if total_want else 0
     ids: list[int] = []
     for mod, n in parts:
@@ -4738,29 +4851,31 @@ def template_paper(key: str = "", target: str = "", paper: str = "",
         if want <= 0:
             continue
         frag, margs = _module_where(mod)
+        base_args = tuple(margs) + exam_args
         if mod == "资料分析":
-            # 按材料整篇抽（同样受目标卷源范围约束）
+            # 按材料整篇抽（同样受目标卷源范围与留卷保护约束）
             fps = conn.execute(
                 f"SELECT DISTINCT material_fp FROM documents WHERE kind='真题' "
-                f"AND {frag} AND material_fp!=''{exam_sql} ORDER BY RANDOM() LIMIT ?",
-                tuple(margs) + exam_args + (max(1, want // 5),)).fetchall()
+                f"AND {frag} AND material_fp!=''{exam_sql}{protect_sql} ORDER BY RANDOM() LIMIT ?",
+                base_args + protect_args + (max(1, want // 5),)).fetchall()
             got: list[int] = []
             for r in fps:
                 sub = conn.execute(
                     f"SELECT id FROM documents WHERE kind='真题' AND material_fp=?"
-                    f"{exam_sql} ORDER BY id",
-                    (r["material_fp"],) + exam_args).fetchall()
+                    f"{exam_sql}{protect_sql} ORDER BY id",
+                    (r["material_fp"],) + exam_args + protect_args).fetchall()
                 got.extend(s["id"] for s in sub)
             ids.extend(got[:want])
         else:
             rows = conn.execute(
-                f"SELECT id FROM documents WHERE kind='真题' AND {frag}{exam_sql} "
+                f"SELECT id FROM documents WHERE kind='真题' AND {frag}{exam_sql}{protect_sql} "
                 "ORDER BY RANDOM() LIMIT ?",
-                tuple(margs) + exam_args + (want,)).fetchall()
+                base_args + protect_args + (want,)).fetchall()
             ids.extend(r["id"] for r in rows)
     conn.close()
     parts_detail = [
-        {"module": mod, "want": n, "avail": avail[mod], "planned": plan[mod]}
+        {"module": mod, "want": n, "avail": avail[mod], "planned": plan[mod],
+         "reserved_excluded": excluded[mod]}
         for mod, n in parts
     ]
     meta = {
@@ -4775,11 +4890,18 @@ def template_paper(key: str = "", target: str = "", paper: str = "",
         "parts": parts_detail,
         "scale": round(scale, 3),
         "lack": lack,
+        "reservation_excluded_total": sum(excluded.values()),
+        "blocked_by_reservations": bool(
+            not ids and sum(excluded.values()) > 0),
     }
     if not ids:
+        err = "当前目标与年度暂无可用真题，已列出各模块缺口；可切换年度/目标或使用自定义训练"
+        if meta["blocked_by_reservations"]:
+            err = ("当前目标与年度可用真题已被留卷保护排除，未静默补回；"
+                   "可在留卷管理解除对应套卷后重试")
         return {
             "ok": False,
-            "error": "当前目标与年度暂无可用真题，已列出各模块缺口；可切换年度/目标或使用自定义训练",
+            "error": err,
             "name": name, "ids": [], **meta,
         }
     return {
@@ -6769,3 +6891,741 @@ def essay_weak_by_point() -> list[tuple[str, str, int]]:
     except sqlite3.Error:
         return []
     return [(r["category"], r["point_name"], r["miss_count"]) for r in rows]
+
+
+# ================================================================
+# EXAM-P0-002：个人留卷、跨卷避重、开卷快照与首答报告
+# ================================================================
+
+_GROUP_LABELS = {
+    "first": "独立首答",
+    "same_qid": "同题复做",
+    "same_material": "仅同材料",
+    "missing_id": "标识不全 / 历史记录有限",
+}
+_GROUP_ORDER = ["first", "same_qid", "same_material", "missing_id"]
+
+
+def _jlist(text) -> list:
+    try:
+        v = json.loads(text or "[]")
+        return v if isinstance(v, list) else []
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+
+
+def _content_sig(conn) -> str:
+    try:
+        r = conn.execute(
+            "SELECT COUNT(*) c, COALESCE(MAX(id),0) m FROM documents").fetchone()
+        return f"{int(r['c'] or 0)}:{int(r['m'] or 0)}"
+    except sqlite3.Error:
+        return ""
+
+
+def _paper_snapshot(conn, exam: str) -> tuple[list, list[str], list[str], list[int]]:
+    rows = conn.execute(
+        "SELECT id, qid, material_fp FROM documents WHERE kind='真题' AND exam=? "
+        "ORDER BY id", (exam,)).fetchall()
+    qids = sorted({str(r["qid"] or "").strip() for r in rows
+                   if str(r["qid"] or "").strip()})
+    fps = sorted({str(r["material_fp"] or "").strip() for r in rows
+                  if str(r["material_fp"] or "").strip()})
+    return rows, qids, fps, [int(r["id"]) for r in rows]
+
+
+def _history_sets(conn) -> dict:
+    qids = {str(r["qid"]) for r in conn.execute(
+        "SELECT DISTINCT qid FROM answers WHERE qid IS NOT NULL AND qid<>''")}
+    ids = {int(r["doc_id"]) for r in conn.execute(
+        "SELECT DISTINCT doc_id FROM answers")}
+    fps = {str(r["material_fp"]) for r in conn.execute(
+        """SELECT DISTINCT d.material_fp FROM documents d
+           WHERE d.material_fp IS NOT NULL AND d.material_fp<>''
+             AND (d.id IN (SELECT doc_id FROM answers)
+                  OR (d.qid IS NOT NULL AND d.qid<>''
+                      AND d.qid IN (SELECT qid FROM answers
+                                    WHERE qid IS NOT NULL AND qid<>'')))""")}
+    return {"qids": qids, "ids": ids, "fps": fps}
+
+
+def _classify_doc(row, hist: dict) -> str:
+    qid = str(row["qid"] or "").strip()
+    fp = str(row["material_fp"] or "").strip()
+    did = int(row["id"])
+    if qid and (qid in hist["qids"] or did in hist["ids"]):
+        return "same_qid"
+    if not qid:
+        return "missing_id"
+    if fp and fp in hist["fps"]:
+        return "same_material"
+    return "first"
+
+
+def _reservation_resolve_exam(conn, row) -> tuple[str, str]:
+    """返回 (当前可对应的卷名, 状态 ok/relinked/unlinked)。"""
+    exam = str(row["exam"] or "")
+    if conn.execute(
+            "SELECT 1 FROM documents WHERE kind='真题' AND exam=? LIMIT 1",
+            (exam,)).fetchone():
+        return exam, "ok"
+    qids = [str(q) for q in _jlist(row["qids_json"]) if str(q or "").strip()]
+    if not qids:
+        return "", "unlinked"
+    ph = ",".join("?" * len(qids))
+    rows = conn.execute(
+        f"""SELECT exam, COUNT(*) c FROM documents
+            WHERE kind='真题' AND exam!='' AND qid IN ({ph})
+            GROUP BY exam ORDER BY c DESC LIMIT 2""", tuple(qids)).fetchall()
+    if not rows:
+        return "", "unlinked"
+    top = rows[0]
+    if int(top["c"] or 0) < max(1, len(qids) // 2):
+        return "", "unlinked"
+    if len(rows) > 1 and int(rows[1]["c"] or 0) == int(top["c"] or 0):
+        return "", "unlinked"      # 无法唯一对应 → 待重新关联
+    return str(top["exam"]), "relinked"
+
+
+def _reservation_item(conn, row) -> dict:
+    qids = [str(q) for q in _jlist(row["qids_json"]) if str(q or "").strip()]
+    fps = [str(f) for f in _jlist(row["fps_json"]) if str(f or "").strip()]
+    doc_ids = [int(i) for i in _jlist(row["doc_ids_json"]) if str(i).isdigit()]
+    cur_exam, status = _reservation_resolve_exam(conn, row)
+    cur_qids: set[str] = set()
+    cur_fps: set[str] = set()
+    cur_count = 0
+    if cur_exam:
+        docs = conn.execute(
+            "SELECT id, qid, material_fp FROM documents "
+            "WHERE kind='真题' AND exam=?", (cur_exam,)).fetchall()
+        cur_count = len(docs)
+        cur_qids = {str(r["qid"] or "").strip() for r in docs
+                    if str(r["qid"] or "").strip()}
+        cur_fps = {str(r["material_fp"] or "").strip() for r in docs
+                   if str(r["material_fp"] or "").strip()}
+    missing_qids = [q for q in qids if q not in cur_qids] if cur_exam else list(qids)
+    missing_fps = [f for f in fps if f not in cur_fps] if cur_exam else list(fps)
+    status_label = {"ok": "有效", "relinked": "已重新关联",
+                    "unlinked": "待重新关联"}[status]
+    return {
+        "id": int(row["id"]), "res_id": row["res_id"],
+        "exam": row["exam"], "current_exam": cur_exam,
+        "title": row["title"] or row["exam"],
+        "version": int(row["version"] or 1),
+        "active": bool(row["active"]),
+        "created_at": float(row["created_at"] or 0),
+        "updated_at": float(row["updated_at"] or 0),
+        "released_at": float(row["released_at"] or 0),
+        "status": status, "status_label": status_label,
+        "qids_count": len(qids), "fps_count": len(fps),
+        "doc_ids_count": len(doc_ids),
+        "matched_qids": len(qids) - len(missing_qids),
+        "missing_qids": missing_qids, "missing_fps": missing_fps,
+        "current_count": cur_count,
+        "exam_key": row["exam_key"] or _exam_key(row["exam"] or ""),
+    }
+
+
+def list_reservations(include_released: bool = False) -> dict:
+    conn = connect()
+    try:
+        sql = ("SELECT * FROM exam_reservations" +
+               ("" if include_released else " WHERE active=1") +
+               " ORDER BY created_at DESC, id DESC")
+        rows = conn.execute(sql).fetchall()
+        items = [_reservation_item(conn, r) for r in rows]
+        return {"items": items, "total": len(items)}
+    except sqlite3.OperationalError:
+        return {"items": [], "total": 0}
+    finally:
+        conn.close()
+
+
+def reserve_exam(exam: str) -> dict:
+    exam = str(exam or "").strip()
+    if not exam:
+        return {"ok": False, "error": "缺少卷名"}
+    conn = connect()
+    try:
+        rows, qids, fps, doc_ids = _paper_snapshot(conn, exam)
+        if not rows:
+            return {"ok": False, "error": "未找到该套卷或卷内暂无题目"}
+        conn.execute("BEGIN IMMEDIATE")
+        active = conn.execute(
+            "SELECT * FROM exam_reservations WHERE exam=? AND active=1",
+            (exam,)).fetchone()
+        if active:
+            conn.commit()
+            return {"ok": True, "created": False, "item": _reservation_item(conn, active)}
+        mx = conn.execute(
+            "SELECT COALESCE(MAX(version),0) v FROM exam_reservations WHERE exam=?",
+            (exam,)).fetchone()
+        version = int(mx["v"] or 0) + 1
+        now = time.time()
+        res_id = "res-" + uuid.uuid4().hex[:12]
+        conn.execute(
+            """INSERT INTO exam_reservations
+               (res_id,exam,exam_key,title,version,active,created_at,updated_at,
+                qids_json,fps_json,doc_ids_json,content_sig,meta_json)
+               VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?)""",
+            (res_id, exam, _exam_key(exam), exam, version, now, now,
+             json.dumps(qids, ensure_ascii=False),
+             json.dumps(fps, ensure_ascii=False),
+             json.dumps(doc_ids), _content_sig(conn),
+             json.dumps(exam_paper_meta(exam), ensure_ascii=False)))
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM exam_reservations WHERE res_id=?", (res_id,)).fetchone()
+        return {"ok": True, "created": True, "item": _reservation_item(conn, row)}
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        row = conn.execute(
+            "SELECT * FROM exam_reservations WHERE exam=? AND active=1",
+            (exam,)).fetchone()
+        return {"ok": True, "created": False,
+                "item": _reservation_item(conn, row) if row else None}
+    finally:
+        conn.close()
+
+
+def release_exam(exam: str, version=None) -> dict:
+    exam = str(exam or "").strip()
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM exam_reservations WHERE exam=? AND active=1",
+            (exam,)).fetchone()
+        if not row:
+            conn.commit()
+            return {"ok": True, "released": False, "already": True}
+        if version is not None and str(version) != "" and int(version) != int(row["version"] or 1):
+            conn.commit()
+            return {
+                "ok": False, "code": "stale",
+                "error": "留卷版本已更新，请刷新后再解除",
+                "item": _reservation_item(conn, row),
+            }
+        now = time.time()
+        conn.execute(
+            "UPDATE exam_reservations SET active=0, updated_at=?, released_at=? "
+            "WHERE id=?", (now, now, row["id"]))
+        conn.commit()
+        row2 = conn.execute(
+            "SELECT * FROM exam_reservations WHERE id=?", (row["id"],)).fetchone()
+        return {"ok": True, "released": True, "item": _reservation_item(conn, row2)}
+    finally:
+        conn.close()
+
+
+def _reservation_protected_clause(conn, alias: str = "") -> tuple[str, tuple]:
+    """生成「命中有效留卷保护范围」的 OR 条件（不含 NOT）。"""
+    try:
+        rows = conn.execute(
+            "SELECT * FROM exam_reservations WHERE active=1").fetchall()
+    except sqlite3.OperationalError:
+        return "", ()
+    if not rows:
+        return "", ()
+    p = f"{alias}." if alias else ""
+    cur_sig = _content_sig(conn)
+    exams: set[str] = set()
+    qids: set[str] = set()
+    fps: set[str] = set()
+    ids: set[int] = set()
+    for r in rows:
+        exams.add(str(r["exam"]))
+        cur_exam, _ = _reservation_resolve_exam(conn, r)
+        if cur_exam:
+            exams.add(cur_exam)
+        qids.update(str(q) for q in _jlist(r["qids_json"]) if str(q or "").strip())
+        fps.update(str(f) for f in _jlist(r["fps_json"]) if str(f or "").strip())
+        if cur_sig and r["content_sig"] and r["content_sig"] == cur_sig:
+            ids.update(int(i) for i in _jlist(r["doc_ids_json"]) if str(i).isdigit())
+    clauses: list[str] = []
+    args: list = []
+    if exams:
+        ex = sorted(exams)
+        clauses.append(f"{p}exam IN ({','.join('?' * len(ex))})")
+        args.extend(ex)
+    if qids:
+        qs = sorted(qids)
+        clauses.append(f"({p}qid IS NOT NULL AND {p}qid<>'' AND {p}qid IN ({','.join('?' * len(qs))}))")
+        args.extend(qs)
+    if fps:
+        fs = sorted(fps)
+        clauses.append(f"({p}material_fp IS NOT NULL AND {p}material_fp<>'' AND {p}material_fp IN ({','.join('?' * len(fs))}))")
+        args.extend(fs)
+    if ids:
+        iids = sorted(ids)
+        clauses.append(f"{p}id IN ({','.join('?' * len(iids))})")
+        args.extend(iids)
+    if not clauses:
+        return "", ()
+    return " OR ".join(clauses), tuple(args)
+
+
+def reservation_protect_sql(conn, alias: str = "") -> tuple[str, tuple]:
+    """生成「排除有效留卷保护范围」的 SQL 条件（空 qid/fp 不跨卷匹配）。
+
+    保护来源：有效留卷卷名下的当前文档（含缺标识题）、快照里的非空 qid、
+    快照里的非空 material_fp；数字 id 仅在题库指纹一致时兜底。
+    """
+    clause, args = _reservation_protected_clause(conn, alias)
+    if not clause:
+        return "", ()
+    return " AND NOT (" + clause + ")", args
+
+
+def reservation_protected_sql(conn, alias: str = "") -> tuple[str, tuple]:
+    """生成「命中有效留卷保护范围」的 SQL 条件（用于搜题/详情提示）。"""
+    clause, args = _reservation_protected_clause(conn, alias)
+    if not clause:
+        return "", ()
+    return " AND (" + clause + ")", args
+
+
+def active_reservation_count() -> int:
+    try:
+        conn = connect()
+        try:
+            return int(conn.execute(
+                "SELECT COUNT(*) c FROM exam_reservations WHERE active=1"
+            ).fetchone()["c"] or 0)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return 0
+
+
+def protected_doc_ids(conn) -> set[int]:
+    sql, args = reservation_protected_sql(conn)
+    if not sql:
+        return set()
+    rows = conn.execute(
+        "SELECT id FROM documents WHERE 1=1" + sql, args).fetchall()
+    return {int(r["id"]) for r in rows}
+
+
+def doc_reservation_info(doc_id: int) -> dict:
+    """某题是否落在留卷保护范围内，以及对应留卷卷名。"""
+    conn = connect()
+    try:
+        sql, args = reservation_protected_sql(conn)
+        if not sql:
+            return {"reserved": False, "exams": []}
+        row = conn.execute(
+            "SELECT id FROM documents WHERE id=? AND 1=1" + sql,
+            (int(doc_id),) + args).fetchone()
+        if not row:
+            return {"reserved": False, "exams": []}
+        exams = []
+        for r in conn.execute(
+                "SELECT * FROM exam_reservations WHERE active=1").fetchall():
+            cur_exam, _ = _reservation_resolve_exam(conn, r)
+            exams.append(cur_exam or r["exam"])
+        return {"reserved": True, "exams": sorted(set(exams))}
+    except sqlite3.Error:
+        return {"reserved": False, "exams": []}
+    finally:
+        conn.close()
+
+
+def reservation_preview(exam: str, module: str = "", kaodian: str = "",
+                        target: str = "", paper: str = "", year: str = "") -> dict:
+    exam = str(exam or "").strip()
+    conn = connect()
+    try:
+        rows = conn.execute(
+            f"SELECT id, qid, material_fp, {_eff_module_sql()} module, kaodian "
+            "FROM documents WHERE kind='真题' AND exam=? ORDER BY id",
+            (exam,)).fetchall()
+        if not rows:
+            return {"ok": False, "error": "未找到该套卷", "exam": exam}
+        hist = _history_sets(conn)
+        counts = {"same_qid": 0, "missing_id": 0, "same_material": 0, "first": 0}
+        for r in rows:
+            counts[_classify_doc(r, hist)] += 1
+        filtered = []
+        for r in rows:
+            if module and str(r["module"] or "") != module:
+                continue
+            if kaodian and not str(r["kaodian"] or "").startswith(kaodian):
+                continue
+            filtered.append(r)
+        protected = protected_doc_ids(conn)
+        reserved_excluded = sum(1 for r in filtered if int(r["id"]) in protected)
+        # 与其它留卷卷的重合提示
+        active_rows = conn.execute(
+            "SELECT * FROM exam_reservations WHERE active=1").fetchall()
+        self_row = next((r for r in active_rows if str(r["exam"]) == exam), None)
+        overlaps = []
+        for r in active_rows:
+            if str(r["exam"]) == exam:
+                continue
+            other_exam, _ = _reservation_resolve_exam(conn, r)
+            oq = {str(q) for q in _jlist(r["qids_json"]) if str(q or "").strip()}
+            of = {str(f) for f in _jlist(r["fps_json"]) if str(f or "").strip()}
+            if other_exam:
+                od = conn.execute(
+                    "SELECT qid, material_fp FROM documents WHERE kind='真题' AND exam=?",
+                    (other_exam,)).fetchall()
+                oq.update(str(x["qid"] or "").strip() for x in od if str(x["qid"] or "").strip())
+                of.update(str(x["material_fp"] or "").strip() for x in od if str(x["material_fp"] or "").strip())
+            same_q = same_m = 0
+            for r0 in rows:
+                q = str(r0["qid"] or "").strip()
+                fp = str(r0["material_fp"] or "").strip()
+                if q and q in oq:
+                    same_q += 1
+                elif fp and fp in of:
+                    same_m += 1
+            if same_q + same_m:
+                overlaps.append({
+                    "exam": r["exam"], "current_exam": other_exam,
+                    "res_id": r["res_id"], "version": int(r["version"] or 1),
+                    "same_qid": same_q, "same_material": same_m,
+                    "total": same_q + same_m,
+                })
+        meta = exam_paper_meta(exam)
+        out = {
+            "ok": True, "exam": exam, "total": len(rows),
+            "answered_same": counts["same_qid"],
+            "only_material": counts["same_material"],
+            "missing_identifier": counts["missing_id"],
+            "no_record": counts["first"],
+            "eligible": len(filtered),
+            "reserved_excluded": reserved_excluded,
+            "remaining_candidates": max(0, len(filtered) - reserved_excluded),
+            "reserved_self": ({
+                "res_id": self_row["res_id"],
+                "version": int(self_row["version"] or 1),
+                "exam": self_row["exam"],
+            } if self_row else None),
+            "overlaps": overlaps,
+        }
+        out.update({
+            "year": meta.get("year", ""), "target": meta.get("target", ""),
+            "paper": meta.get("paper", ""), "paper_name": meta.get("paper_name", ""),
+            "status": meta.get("status", ""), "expected": meta.get("expected"),
+            "c": meta.get("c", len(rows)),
+            "rule_source": meta.get("rule_source", ""), "note": meta.get("note", ""),
+        })
+        return out
+    finally:
+        conn.close()
+
+
+# ---------------- 开卷快照 / 交卷会话 ----------------
+
+def _tri_bool(v):
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return bool(v)
+    if isinstance(v, str):
+        s = v.strip().lower()
+        if s in ("", "null", "none"):
+            return None
+        if s in ("true", "1", "yes"):
+            return True
+        if s in ("false", "0", "no"):
+            return False
+    return bool(v)
+
+
+def open_exam_session(exam: str, ids: list, title: str = "",
+                      reservation: dict | None = None, legacy: bool = False) -> dict:
+    clean_ids = [int(i) for i in ids if str(i).isdigit()]
+    conn = connect()
+    try:
+        if not clean_ids:
+            return {"ok": False, "error": "题号为空，无法开卷"}
+        hist = _history_sets(conn)
+        rows = {}
+        if clean_ids:
+            ph = ",".join("?" * len(clean_ids))
+            for r in conn.execute(
+                    f"SELECT id, qid, material_fp FROM documents WHERE id IN ({ph})",
+                    tuple(clean_ids)).fetchall():
+                rows[int(r["id"])] = r
+        cats = {}
+        for did in clean_ids:
+            if legacy or did not in rows:
+                cats[str(did)] = "missing_id"
+            else:
+                cats[str(did)] = _classify_doc(rows[did], hist)
+        now = time.time()
+        sid = "s-" + uuid.uuid4().hex[:16]
+        res = reservation if isinstance(reservation, dict) else {}
+        conn.execute(
+            """INSERT INTO exam_sessions
+               (session_id,exam,title,opened_at,reservation_id,reservation_exam,
+                reservation_version,legacy,categories_json,items_json,status,settled_at,result_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?, 'open', 0, '')""",
+            (sid, str(exam or title or ""), str(title or exam or ""), now,
+             str(res.get("res_id") or ""), str(res.get("exam") or exam or ""),
+             int(res.get("version") or 0), 1 if legacy else 0,
+             json.dumps(cats, ensure_ascii=False),
+             json.dumps(clean_ids)))
+        conn.commit()
+        return {
+            "ok": True, "session_id": sid, "exam": str(exam or title or ""),
+            "title": str(title or exam or ""), "opened_at": now,
+            "legacy": bool(legacy), "categories": cats, "items": clean_ids,
+            "reservation_id": str(res.get("res_id") or ""),
+            "reservation_exam": str(res.get("exam") or exam or ""),
+            "reservation_version": int(res.get("version") or 0),
+        }
+    finally:
+        conn.close()
+
+
+def get_exam_session(session_id: str) -> dict | None:
+    conn = connect()
+    try:
+        r = conn.execute(
+            "SELECT * FROM exam_sessions WHERE session_id=?",
+            (str(session_id or ""),)).fetchone()
+        if not r:
+            return None
+        out = dict(r)
+        out["categories"] = json.loads(r["categories_json"] or "{}")
+        out["items"] = _jlist(r["items_json"])
+        out["result"] = json.loads(r["result_json"] or "null") if r["result_json"] else None
+        return out
+    finally:
+        conn.close()
+
+
+def _empty_group(key: str) -> dict:
+    return {"key": key, "label": _GROUP_LABELS.get(key, key),
+            "ok": 0, "wrong": 0, "blank": 0, "ungraded": 0,
+            "judged": 0, "rate": None}
+
+
+def _finish_group(g: dict) -> dict:
+    g["judged"] = g["ok"] + g["wrong"]
+    g["rate"] = round(g["ok"] / g["judged"] * 100, 1) if g["judged"] else None
+    return g
+
+
+def _build_first_answer_report(session_row, submitted: dict,
+                               existing: dict) -> dict:
+    try:
+        cats = json.loads(session_row["categories_json"] or "{}")
+    except (TypeError, ValueError):
+        cats = {}
+    items = [int(i) for i in _jlist(session_row["items_json"]) if str(i).isdigit()]
+    groups = {k: _empty_group(k) for k in _GROUP_ORDER}
+    details = []
+    for did in items:
+        key = cats.get(str(did), "missing_id")
+        if key not in groups:
+            key = "missing_id"
+        g = groups[key]
+        sub = submitted.get(did)
+        status = "blank"
+        if sub is not None:
+            sel = str(sub.get("selected") or "")
+            if not sel:
+                g["blank"] += 1
+            else:
+                correct = sub.get("correct")
+                if correct is None:
+                    g["ungraded"] += 1
+                    status = "ungraded"
+                elif correct:
+                    g["ok"] += 1
+                    status = "ok"
+                else:
+                    g["wrong"] += 1
+                    status = "wrong"
+        elif did in existing:
+            correct = existing[did]
+            if correct is None:
+                g["ungraded"] += 1
+                status = "ungraded"
+            elif correct:
+                g["ok"] += 1
+                status = "ok"
+            else:
+                g["wrong"] += 1
+                status = "wrong"
+        else:
+            g["blank"] += 1
+        details.append({
+            "doc_id": did, "group": key, "status": status,
+            "selected": (str(sub.get("selected") or "") if sub else ""),
+            "correct": (None if sub is None and did not in existing
+                        else (sub.get("correct") if sub is not None
+                              else existing.get(did))),
+        })
+    glist = [_finish_group(groups[k]) for k in _GROUP_ORDER]
+    overall = _empty_group("all")
+    overall["label"] = "全卷"
+    for g in glist:
+        for k in ("ok", "wrong", "blank", "ungraded", "judged"):
+            overall[k] += g[k]
+    _finish_group(overall)
+    return {
+        "groups": glist,
+        "overall": overall,
+        "details": details,
+        "first_wrong_ids": [d["doc_id"] for d in details
+                            if d["group"] == "first" and d["status"] == "wrong"],
+        "legacy": bool(session_row["legacy"]),
+        "note": ("旧草稿缺少可靠开卷快照，相关题位归「历史记录有限」"
+                 if session_row["legacy"] else ""),
+        "empty_text": "" if overall["judged"] else "暂无可判分记录",
+        "generated_at": time.time(),
+    }
+
+
+def add_answers_batch(items: list, session_id: str = "") -> dict:
+    """批量落库（三态保留）+ 开卷会话幂等重试 + 首答报告 + 自动解除留卷。"""
+    clean = []
+    for it in (items or []):
+        if isinstance(it, dict):
+            d = it
+        else:
+            d = {
+                "doc_id": getattr(it, "doc_id", 0),
+                "selected": getattr(it, "selected", ""),
+                "correct": getattr(it, "correct", None),
+                "ms": getattr(it, "ms", 0),
+                "guessed": getattr(it, "guessed", False),
+            }
+        try:
+            did = int(d.get("doc_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if did <= 0:
+            continue
+        clean.append({
+            "doc_id": did,
+            "selected": str(d.get("selected") or ""),
+            "correct": _tri_bool(d.get("correct")),
+            "ms": int(d.get("ms") or 0),
+            "guessed": bool(d.get("guessed")),
+        })
+    sid = str(session_id or "").strip()
+    conn = connect()
+    try:
+        sess = None
+        if sid:
+            sess = conn.execute(
+                "SELECT * FROM exam_sessions WHERE session_id=?", (sid,)).fetchone()
+            if not sess:
+                sid = ""
+            elif sess["status"] == "settled" and sess["result_json"]:
+                try:
+                    saved = json.loads(sess["result_json"])
+                except (TypeError, ValueError):
+                    saved = None
+                if isinstance(saved, dict):
+                    return {
+                        "ok": True, "n": 0, "total": len(clean),
+                        "replayed": True, "annihilated": [],
+                        "session_id": sid,
+                        "report": saved.get("report"),
+                        "reservation_released": bool(saved.get("reservation_released")),
+                        "reservation_release_reason": saved.get("reservation_release_reason", ""),
+                    }
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            pass
+        now = time.time()
+        annihilated: list[int] = []
+        newly: list[tuple[int, bool]] = []
+        inserted = 0
+        existing: dict[int, bool | None] = {}
+        if sid:
+            for r in conn.execute(
+                    "SELECT doc_id, correct FROM exam_session_results WHERE session_id=?",
+                    (sid,)).fetchall():
+                existing[int(r["doc_id"])] = (
+                    None if r["correct"] is None else bool(r["correct"]))
+        for it in clean:
+            did = it["doc_id"]
+            if sid and did in existing:
+                continue        # 同会话重试：已落库题不重复写
+            correct = it["correct"]
+            graded = correct is not None
+            prev = conn.execute(
+                """SELECT MAX(CASE WHEN correct=0 THEN id END) lw,
+                          MAX(CASE WHEN correct=1 THEN id END) lr
+                   FROM answers WHERE doc_id=?""", (did,)).fetchone()
+            cur = conn.execute(
+                f"""INSERT INTO answers(doc_id,qid,selected,correct,ms,created_at,guessed)
+                    VALUES(?,{_QID_OF_DOC},?,?,?,?,?)""",
+                (did, did, it["selected"], int(correct) if graded else None,
+                 it["ms"], now, int(it["guessed"])))
+            ans_id = cur.lastrowid
+            inserted += 1
+            if graded and correct and (prev["lw"] or 0) > (prev["lr"] or 0):
+                annihilated.append(did)
+            if sid:
+                conn.execute(
+                    """INSERT OR REPLACE INTO exam_session_results
+                       (session_id,doc_id,answer_id,correct,created_at)
+                       VALUES(?,?,?,?,?)""",
+                    (sid, did, ans_id, int(correct) if graded else None, now))
+                existing[did] = correct
+            if graded:
+                newly.append((did, bool(correct) and not it["guessed"]))
+        report = None
+        released = False
+        release_reason = ""
+        if sid and sess is not None:
+            submitted = {it["doc_id"]: it for it in clean}
+            report = _build_first_answer_report(sess, submitted, existing)
+            report["session_id"] = sid
+            report["exam"] = sess["exam"]
+            report["title"] = sess["title"]
+            report["opened_at"] = float(sess["opened_at"] or 0)
+            report["settled_at"] = now
+            # 自动解除：只解除开卷时绑定的那次留卷版本
+            rid = str(sess["reservation_id"] or "")
+            rver = int(sess["reservation_version"] or 0)
+            if rid and rver:
+                row = conn.execute(
+                    "SELECT * FROM exam_reservations WHERE res_id=?", (rid,)).fetchone()
+                if row and int(row["active"] or 0) == 1 and int(row["version"] or 1) == rver:
+                    conn.execute(
+                        "UPDATE exam_reservations SET active=0, updated_at=?, released_at=? "
+                        "WHERE id=?", (now, now, row["id"]))
+                    released = True
+                    release_reason = "交卷成功，自动解除对应留卷"
+                elif row and int(row["active"] or 0) == 1:
+                    release_reason = "留卷版本已更新，保留新留卷"
+                else:
+                    release_reason = "对应留卷已解除或版本已更新"
+            payload = {"report": report, "reservation_released": released,
+                       "reservation_release_reason": release_reason,
+                       "annihilated": annihilated}
+            conn.execute(
+                "UPDATE exam_sessions SET status='settled', settled_at=?, result_json=? "
+                "WHERE session_id=?",
+                (now, json.dumps(payload, ensure_ascii=False), sid))
+        conn.commit()
+        # 复习排期 / 掌握度在事务提交后执行；重试不会重复写答案，也不会重复推进
+        for did, is_ok in newly:
+            try:
+                _schedule_review(did, is_ok)
+                update_mastery(did, is_ok)
+            except Exception:  # noqa: BLE001
+                log.debug("交卷后复习/掌握度更新失败 doc=%s", did, exc_info=True)
+        return {
+            "ok": True, "n": inserted,
+            "total": len(clean), "replayed": False,
+            "annihilated": annihilated, "session_id": sid,
+            "report": report, "reservation_released": released,
+            "reservation_release_reason": release_reason,
+        }
+    finally:
+        conn.close()

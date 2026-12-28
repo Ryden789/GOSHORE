@@ -2496,6 +2496,315 @@ def check_browser():
         except Exception as e:
             record(False, TARGET_NAME, f"异常：{e}")
 
+        # ============================================================
+        # EXAM-P0-002：个人留卷 / 跨卷避重 / 双端提示 / 开卷快照与首答报告
+        # ============================================================
+        RES_NAME = "EXAM-P0-002 个人留卷与首答报告"
+        problems = []
+        stage = "init"
+        try:
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "guokao", "secondary": "",
+                "papers": {"guokao": "city"}, "years": {"guokao": "2026"}}})
+
+            # 1) 接口：留卷唯一/幂等、预览口径、空池原因、模板缺口、版本解除
+            qs = urllib.parse.urlencode({"target": "guokao", "year": "2026", "paper": "city"})
+            code, ex = http_get("/api/exams?" + qs)
+            exams = ex.get("items") or []
+            exam = ""
+            if code == 200 and exams:
+                cand = [x for x in exams
+                        if "2026年国家公务员" in x.get("exam", "")
+                        and "地市" in x.get("exam", "")] or exams
+                exam = cand[0]["exam"]
+            if not exam:
+                problems.append(f"未找到 2026 国考地市级卷：HTTP {code} items={len(exams)}")
+            else:
+                code, p0 = http_post("/api/exam-reservations/preview", {"exam": exam})
+                if code != 200 or not p0.get("ok") or p0.get("reserved_self") is not None:
+                    problems.append(f"初始预览异常：HTTP {code} ok={p0.get('ok')}")
+                code, r1 = http_post("/api/exam-reservations", {"action": "reserve", "exam": exam})
+                code2, r2 = http_post("/api/exam-reservations", {"action": "reserve", "exam": exam})
+                if (code != 200 or not r1.get("ok") or not r1.get("created")
+                        or not r2.get("ok") or r2.get("created")
+                        or r2.get("item", {}).get("res_id") != r1.get("item", {}).get("res_id")):
+                    problems.append(f"留卷唯一/幂等异常：r1={r1} r2={r2}")
+                code, listed = http_get("/api/exam-reservations")
+                if code != 200 or listed.get("total") != 1:
+                    problems.append(f"留卷列表异常：{listed}")
+                code, p1 = http_post("/api/exam-reservations/preview", {"exam": exam})
+                if (not p1.get("reserved_self") or p1.get("reserved_excluded", 0) <= 0
+                        or p1.get("remaining_candidates") != 0):
+                    problems.append(f"留卷后预览未体现排除：{p1}")
+                # 智能/顺序/随机空池：不静默补回，给出留卷原因
+                code, rp = http_post("/api/paper", {
+                    "module": "政治理论", "n": 5, "target": "guokao",
+                    "paper": "city", "year": "2026"})
+                if rp.get("ids") or not rp.get("blocked_by_reservations") or "留卷" not in rp.get("reason", ""):
+                    problems.append(f"空池未说明留卷原因：{rp}")
+                code, rs = http_post("/api/paper/sequential", {
+                    "module": "政治理论", "n": 5, "target": "guokao",
+                    "paper": "city", "year": "2026"})
+                if rs.get("ids") or not rs.get("blocked_by_reservations"):
+                    problems.append(f"顺序组卷未排除留卷：{rs}")
+                code, rt = http_post("/api/exam-template", {
+                    "target": "guokao", "paper": "city", "year": "2026"})
+                if rt.get("ok") or not rt.get("blocked_by_reservations") or "留卷" not in rt.get("error", ""):
+                    problems.append(f"模板缺口未优先说明留卷影响：{rt.get('error')} blocked={rt.get('blocked_by_reservations')}")
+                # 版本校验解除
+                code, bad = http_post("/api/exam-reservations", {
+                    "action": "release", "exam": exam, "version": 99})
+                if bad.get("ok") or bad.get("code") != "stale":
+                    problems.append(f"解除留卷未校验版本：{bad}")
+                code, rel = http_post("/api/exam-reservations", {
+                    "action": "release", "exam": exam, "version": 1})
+                if not rel.get("ok") or not rel.get("released"):
+                    problems.append(f"解除留卷失败：{rel}")
+
+                # 2) 开卷快照 + 交卷幂等 + 首答报告 + 自动解除对应版本留卷
+                code, rr = http_post("/api/exam-reservations", {"action": "reserve", "exam": exam})
+                resv = rr.get("item") or {}
+                if resv.get("version") != 2:
+                    problems.append(f"重新留卷版本未递增：{resv}")
+                code, ep = http_post("/api/exam-paper", {"exam": exam})
+                ids = ep.get("ids") or []
+                if not ids:
+                    problems.append("原卷无题目，无法验证开卷快照")
+                else:
+                    sid3 = ids[:3]
+                    code, so = http_post("/api/exam-session/open", {
+                        "exam": exam, "ids": sid3, "title": exam,
+                        "reservation": {"res_id": resv.get("res_id"), "exam": exam,
+                                        "version": resv.get("version")}})
+                    if code != 200 or not so.get("ok") or not so.get("session_id"):
+                        problems.append(f"开卷快照失败：{so}")
+                    else:
+                        body = {
+                            "session_id": so["session_id"],
+                            "items": [
+                                {"doc_id": sid3[0], "selected": "A", "correct": True, "ms": 1000},
+                                {"doc_id": sid3[1], "selected": "B", "correct": False, "ms": 1200},
+                            ],
+                        }
+                        code, b1 = http_post("/api/answer/batch", body)
+                        code, b2 = http_post("/api/answer/batch", body)
+                        rep = b1.get("report") or {}
+                        ov = rep.get("overall") or {}
+                        if (not b1.get("ok") or b1.get("replayed") or not b1.get("reservation_released")
+                                or ov.get("ok") != 1 or ov.get("wrong") != 1 or ov.get("judged") != 2
+                                or ov.get("rate") != 50.0):
+                            problems.append(f"首答报告/自动解除异常：{b1}")
+                        if not b2.get("ok") or not b2.get("replayed") or b2.get("n") != 0:
+                            problems.append(f"交卷重试未幂等：{b2}")
+                        code, listed2 = http_get("/api/exam-reservations")
+                        if listed2.get("total") != 0:
+                            problems.append(f"交卷后留卷未自动解除：{listed2}")
+                    # 三态 None 不误判错：空分母显示暂无可判分记录
+                    code, so2 = http_post("/api/exam-session/open", {
+                        "exam": exam, "ids": [ids[0]], "title": exam})
+                    code, bt = http_post("/api/answer/batch", {
+                        "session_id": so2.get("session_id"),
+                        "items": [{"doc_id": ids[0], "selected": "A", "correct": None, "ms": 800}]})
+                    ov2 = (bt.get("report") or {}).get("overall") or {}
+                    if (ov2.get("ungraded") != 1 or ov2.get("judged") != 0
+                            or ov2.get("rate") is not None
+                            or (bt.get("report") or {}).get("empty_text") != "暂无可判分记录"):
+                        problems.append(f"三态/空分母口径异常：{bt}")
+
+            # 3) 桌面端：留卷/解除按钮 + 预览提示 + 搜题徽标 + 详情保护门
+            stage = "desktop-open"
+            pd = browser.new_page(viewport={"width": 1440, "height": 900})
+            watch(pd)
+            pd.add_init_script(INIT_JS)
+            pd.goto(BASE + "/index.html#/paper", wait_until="domcontentloaded", timeout=30000)
+            pd.wait_for_selector("#examSel", timeout=20000)
+            pd.wait_for_function(
+                "() => [...document.querySelectorAll('#examSel option')].length > 0", timeout=12000)
+            pd.evaluate("""() => {
+              const s = document.getElementById('examSel');
+              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options[0];
+              s.value = o.value; s.dispatchEvent(new Event('change'));
+            }""")
+            stage = "desktop-preview"
+            pd.wait_for_function(
+                "() => { const e = document.getElementById('examPreview');"
+                " return !!e && e.textContent.includes('剩余候选') && e.textContent.includes('完整性'); }",
+                timeout=10000)
+            stage = "desktop-reserve"
+            pd.locator("#examReserve").click()
+            try:
+                pd.wait_for_function(
+                    "() => { const m = document.getElementById('reserveMsg');"
+                    " const l = document.getElementById('reserveList');"
+                    " return !!m && m.textContent.includes('已留作模考')"
+                    " && !!l && l.textContent.includes('国家公务员'); }", timeout=10000)
+                pd.wait_for_function(
+                    "() => { const e = document.getElementById('examPreview');"
+                    " return !!e && e.textContent.includes('已留卷'); }", timeout=10000)
+            except Exception:
+                print("DEBUG desktop-reserve:",
+                      repr(pd.locator("#reserveMsg").inner_text()),
+                      repr(pd.locator("#reserveList").inner_text()[:200]),
+                      repr(pd.locator("#examPreview").inner_text()[:200]),
+                      repr(pd.input_value("#examSel")),
+                      errs[-5:], flush=True)
+                raise
+            stage = "desktop-search"
+            # 桌面搜题徽标 + 详情保护门（用拦截搜索返回受保护题，详情走真实接口）
+            first_id = 0
+            if exam:
+                code, ep0 = http_post("/api/exam-paper", {"exam": exam})
+                first_id = (ep0.get("ids") or [0])[0]
+            if first_id:
+                pd.route("**/api/search", lambda route: route.fulfill(
+                    status=200, content_type="application/json", body=json.dumps({
+                        "items": [{"id": first_id, "title": "留卷保护验证题", "kind": "真题",
+                                   "module": "判断推理", "kaodian": "图形推理",
+                                   "region": "国考", "year": "2026", "qid": "E2E-RES",
+                                   "reserved": True}],
+                        "total": 1,
+                    }, ensure_ascii=False)))
+                pd.evaluate("location.hash = '#/search'")
+                pd.wait_for_selector("#q", timeout=12000)
+                pd.fill("#q", "留卷")
+                pd.locator("#go").click()
+                pd.wait_for_selector("#list .doc-item", timeout=15000)
+                if pd.locator("#list .reserved-badge").count() <= 0:
+                    problems.append("桌面搜题结果未显示留卷保护徽标")
+                else:
+                    pd.locator("#list .doc-item:has(.reserved-badge)").first.click()
+                    pd.wait_for_function(
+                        "() => (document.body.innerText || '').includes('该题属于留卷保护范围')",
+                        timeout=10000)
+                    pd.locator("#reservedContinue").click()
+                    pd.wait_for_function(
+                        "() => !document.querySelector('#reservedContinue') && !!document.querySelector('.doc-header')",
+                        timeout=10000)
+                pd.unroute("**/api/search")
+            # 桌面解除留卷
+            stage = "desktop-release"
+            pd.evaluate("location.hash = '#/paper'")
+            pd.wait_for_selector("#examSel", timeout=12000)
+            pd.wait_for_function(
+                "() => [...document.querySelectorAll('#examSel option')].length > 0", timeout=10000)
+            pd.evaluate("""() => {
+              const s = document.getElementById('examSel');
+              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options[0];
+              s.value = o.value; s.dispatchEvent(new Event('change'));
+            }""")
+            stage = "desktop-release-show"
+            try:
+                pd.wait_for_function(
+                    "() => { const b = document.getElementById('examRelease');"
+                    " return !!b && b.style.display !== 'none'; }", timeout=10000)
+            except Exception:
+                print("DEBUG desktop-release-show:",
+                      repr(pd.locator("#examPreview").inner_text()[:200]),
+                      repr(pd.locator("#reserveMsg").inner_text()),
+                      repr(pd.locator("#reserveList").inner_text()[:200]),
+                      repr(pd.input_value("#examSel")), errs[-5:], flush=True)
+                raise
+            stage = "desktop-release-click"
+            pd.locator("#examRelease").click()
+            stage = "desktop-release-msg"
+            pd.wait_for_function(
+                "() => { const m = document.getElementById('reserveMsg');"
+                " return !!m && m.textContent.includes('已解除留卷'); }", timeout=10000)
+            stage = "desktop-release-list"
+            pd.wait_for_function(
+                "() => { const l = document.getElementById('reserveList');"
+                " return !!l && !l.textContent.includes('国家公务员'); }", timeout=10000)
+            pd.close()
+
+            # 4) 手机端：留卷/列表解除/搜题保护提示
+            stage = "mobile-open"
+            if exam:
+                http_post("/api/exam-reservations", {"action": "reserve", "exam": exam})
+            pm = browser.new_page(viewport={"width": 390, "height": 844})
+            watch(pm)
+            pm.add_init_script(INIT_JS)
+            pm.goto(BASE + "/m/#/training", wait_until="domcontentloaded", timeout=30000)
+            pm.wait_for_selector("#examFold", timeout=20000)
+            pm.locator("#examFold summary").click()
+            pm.wait_for_selector("#mCatTarget", timeout=8000)
+            pm.wait_for_timeout(250)
+            pm.select_option("#mCatTarget", "guokao")
+            pm.wait_for_timeout(200)
+            pm.select_option("#mCatYear", "2026")
+            pm.select_option("#mCatPaper", "city")
+            pm.wait_for_function(
+                "() => [...document.querySelectorAll('#examSel option')].length > 0", timeout=12000)
+            pm.evaluate("""() => {
+              const s = document.getElementById('examSel');
+              const o = [...s.options].find(x => x.textContent.includes('2026年国家公务员') && x.textContent.includes('地市')) || s.options[0];
+              s.value = o.value; s.dispatchEvent(new Event('change'));
+            }""")
+            stage = "mobile-preview"
+            pm.wait_for_function(
+                "() => { const e = document.getElementById('examPreview');"
+                " return !!e && e.textContent.includes('留卷排除') && e.textContent.includes('已留卷'); }",
+                timeout=10000)
+            # 列表解除留卷
+            stage = "mobile-release"
+            pm.once("dialog", lambda d: d.accept())
+            pm.locator(".m-reserve-release").first.click()
+            pm.wait_for_function(
+                "() => { const l = document.getElementById('reserveList');"
+                " return !!l && !l.textContent.includes('国家公务员'); }", timeout=10000)
+            pm.wait_for_function(
+                "() => { const e = document.getElementById('examPreview');"
+                " return !!e && !e.textContent.includes('已留卷'); }", timeout=10000)
+            # 手机搜题保护徽标 + 确认提示
+            stage = "mobile-search"
+            if exam:
+                http_post("/api/exam-reservations", {"action": "reserve", "exam": exam})
+            if first_id:
+                pm.route("**/api/search", lambda route: route.fulfill(
+                    status=200, content_type="application/json", body=json.dumps({
+                        "items": [{"id": first_id, "title": "留卷保护验证题", "kind": "真题",
+                                   "module": "判断推理", "kaodian": "图形推理",
+                                   "region": "国考", "year": "2026", "qid": "E2E-RES",
+                                   "reserved": True}],
+                        "total": 1,
+                    }, ensure_ascii=False)))
+                pm.evaluate("location.hash = '#/search'")
+                pm.wait_for_selector("#srQ", timeout=12000)
+                pm.fill("#srQ", "留卷")
+                pm.locator("#srGo").click()
+                pm.wait_for_selector("#srList .sr-item", timeout=15000)
+                if "留卷保护" not in pm.locator("#srList").inner_text():
+                    problems.append("手机搜题结果未显示留卷保护提示")
+                else:
+                    dialog_msg = []
+
+                    def _dismiss(d):
+                        dialog_msg.append(d.message)
+                        d.dismiss()
+
+                    pm.once("dialog", _dismiss)
+                    pm.locator("#srList .sr-item:has-text('留卷保护')").first.click()
+                    pm.wait_for_timeout(400)
+                    if not dialog_msg or "留卷保护" not in dialog_msg[0]:
+                        problems.append(f"手机点击受保护题未弹出提示：{dialog_msg}")
+                pm.unroute("**/api/search")
+            pm.close()
+            code, listed_end = http_get("/api/exam-reservations")
+            for it in (listed_end.get("items") or []):
+                http_post("/api/exam-reservations", {
+                    "action": "release", "exam": it.get("exam"),
+                    "version": it.get("version")})
+            if errs:
+                problems.append("页面 JS 错误：" + "；".join(errs[:3]))
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "shiye_c", "secondary": "",
+                "papers": {"shiye_c": "c"}, "years": {"shiye_c": "2026"}}})
+            record(not problems, RES_NAME,
+                   "；".join(problems[:6]) if problems else
+                   "留卷唯一/幂等/版本、预览与空池留卷原因、模板缺口、开卷快照、交卷幂等/三态/自动解除、"
+                   "首答报告、双端留卷管理与搜题/详情保护提示均通过")
+        except Exception as e:
+            record(False, RES_NAME, f"异常[{stage}]：{e}")
+
         browser.close()
 
 

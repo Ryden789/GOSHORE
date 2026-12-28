@@ -103,6 +103,19 @@ def _run_async(coro):
         loop.close()
 
 
+def _empty_pool_extra(ids):
+    if ids:
+        return {}
+    active = db.active_reservation_count()
+    if active:
+        return {
+            "blocked_by_reservations": True,
+            "reason": "当前筛选范围可用题已被留卷保护排除，未静默补回受保护题；可在留卷管理解除对应套卷后重试",
+            "reservation_active": active,
+        }
+    return {"blocked_by_reservations": False, "reason": ""}
+
+
 # wordfill / ai / importer 模块复用手机端设置读取（替代桌面 config.load_settings）
 wordfill.load_settings = _mobile_load_settings
 ai.load_settings = _mobile_load_settings
@@ -1001,6 +1014,16 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"catalog": exam_targets.catalog(),
                             "current": _st.get("exam_targets")
                             or exam_targets.default_targets()})
+            elif path == "/api/exam-reservations":
+                self._json(db.list_reservations(
+                    q("include_released", "0") in ("1", "true", "True")))
+            elif path.startswith("/api/exam-session/"):
+                sid = urllib.parse.unquote(path.rsplit("/", 1)[1])
+                sess = db.get_exam_session(sid)
+                if sess:
+                    self._json(sess)
+                else:
+                    self._err(404)
             elif path == "/api/kaodian-list":
                 self._json({"items": db.kaodian_list()})
             elif path == "/api/kaodian-tree":
@@ -1386,20 +1409,21 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"ids": ids, "requested": _pn, "returned": len(ids),
                             "strict_pool": db.count_paper_pool(
                                 b.get("module", ""), b.get("kaodian", ""),
-                                target=_t, paper=_p, year=_y)})
+                                target=_t, paper=_p, year=_y),
+                            **_empty_pool_extra(ids)})
             elif path == "/api/paper/adaptive":
                 ids = db.adaptive_paper(
                     b.get("module", ""), max(1, min(30, int(b.get("n", 15)))),
                     b.get("kaodian", ""), target=b.get("target", ""),
                     paper=b.get("paper", ""), year=b.get("year", ""))
-                self._json({"ids": ids})
+                self._json({"ids": ids, **_empty_pool_extra(ids)})
             elif path == "/api/paper/sequential":
                 ids = db.sequential_paper(
                     b.get("module", ""), b.get("kaodian", ""),
                     max(1, min(50, int(b.get("n", 10)))),
                     target=b.get("target", ""), paper=b.get("paper", ""),
                     year=b.get("year", ""))
-                self._json({"ids": ids})
+                self._json({"ids": ids, **_empty_pool_extra(ids)})
             elif path == "/api/exam-paper":
                 exam = str(b.get("exam", ""))
                 ids = db.exam_paper_ids(exam)
@@ -1409,8 +1433,11 @@ class _Handler(BaseHTTPRequestHandler):
                     minutes = 120 if n else 0
                 else:
                     minutes = max(10, round(n * 0.89)) if n else 0
+                pv = db.reservation_preview(exam)
                 self._json({"ids": ids, "minutes": minutes, "name": exam,
                             "origin": "paper", "source_label": "原卷 · 真题套卷",
+                            "reserved_self": pv.get("reserved_self"),
+                            "overlaps": pv.get("overlaps", []),
                             **meta})
             elif path == "/api/exam-template":
                 if b.get("target"):
@@ -1420,28 +1447,44 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     res = db.template_paper(key=str(b.get("key", "guokao")))
                 self._json(res)
+            elif path == "/api/exam-reservations":
+                act = str(b.get("action", "reserve") or "").strip().lower()
+                if act == "release":
+                    ver = b.get("version")
+                    self._json(db.release_exam(str(b.get("exam", "")), ver))
+                elif act == "reserve":
+                    self._json(db.reserve_exam(str(b.get("exam", ""))))
+                else:
+                    self._json({"ok": False, "error": "未知操作"})
+            elif path == "/api/exam-reservations/preview":
+                self._json(db.reservation_preview(
+                    str(b.get("exam", "")), module=str(b.get("module", "")),
+                    kaodian=str(b.get("kaodian", "")),
+                    target=str(b.get("target", "")),
+                    paper=str(b.get("paper", "")),
+                    year=str(b.get("year", ""))))
+            elif path == "/api/exam-session/open":
+                self._json(db.open_exam_session(
+                    str(b.get("exam", "")), b.get("ids", []) or [],
+                    title=str(b.get("title", "")),
+                    reservation=b.get("reservation"),
+                    legacy=bool(b.get("legacy"))))
             elif path == "/api/docs/batch":
                 self._json({"items": db.get_docs_batch(b.get("ids", []))})
             elif path == "/api/answer":
                 with _lock:
                     info = db.add_answer(int(b["doc_id"]), b.get("selected", ""),
-                                         bool(b.get("correct")), int(b.get("ms", 0)),
+                                         db._tri_bool(b.get("correct")),
+                                         int(b.get("ms", 0)),
                                          bool(b.get("guessed")))
                 self._json({"ok": True, "annihilated": bool(info.get("annihilated"))})
             elif path == "/api/answer/batch":
                 # 考场模式：交卷时一次性落库本卷全部作答（延迟结算）
+                # EXAM-P0-002：保留三态（None 不误判错），支持 session_id 幂等重试
                 with _lock:
-                    items = b.get("items", []) or []
-                    n = 0
-                    ann = []
-                    for it in items:
-                        info = db.add_answer(int(it["doc_id"]), it.get("selected", ""),
-                                             bool(it.get("correct")), int(it.get("ms", 0)),
-                                             bool(it.get("guessed")))
-                        n += 1
-                        if info.get("annihilated"):
-                            ann.append(int(it["doc_id"]))
-                self._json({"ok": True, "n": n, "annihilated": ann})
+                    res = db.add_answers_batch(
+                        b.get("items", []) or [], str(b.get("session_id", "")))
+                self._json(res)
             elif path == "/api/focus/add":
                 with _lock:
                     total = db.add_focus(int(b.get("seconds", 0)))

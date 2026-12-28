@@ -776,19 +776,17 @@ def api_answer(b: AnswerIn):
 
 class BatchAnswerIn(BaseModel):
     items: list[AnswerIn] = []
+    session_id: str = ""
 
 
 @app.post("/api/answer/batch")
 def api_answer_batch(b: BatchAnswerIn):
-    """考场模式：交卷时一次性落库本卷全部作答（延迟结算，不再一题一判）。"""
-    n = 0
-    annihilated: list[int] = []
-    for it in b.items:
-        info = db.add_answer(it.doc_id, it.selected, it.correct, it.ms, it.guessed)
-        n += 1
-        if info.get("annihilated"):
-            annihilated.append(it.doc_id)
-    return {"ok": True, "n": n, "annihilated": annihilated}
+    """考场模式：交卷时一次性落库本卷全部作答（延迟结算，不再一题一判）。
+
+    EXAM-P0-002：支持开卷会话 session_id，实现交卷幂等重试、首答报告与
+    交卷成功后自动解除对应版本留卷。
+    """
+    return db.add_answers_batch(b.items, b.session_id)
 
 
 class MarkIn(BaseModel):
@@ -1406,6 +1404,19 @@ class PaperIn(BaseModel):
     year: str = ""
 
 
+def _empty_pool_extra(ids: list) -> dict:
+    if ids:
+        return {}
+    active = db.active_reservation_count()
+    if active:
+        return {
+            "blocked_by_reservations": True,
+            "reason": "当前筛选范围可用题已被留卷保护排除，未静默补回受保护题；可在留卷管理解除对应套卷后重试",
+            "reservation_active": active,
+        }
+    return {"blocked_by_reservations": False, "reason": ""}
+
+
 @app.post("/api/paper")
 def api_paper(b: PaperIn):
     n = max(1, min(30, b.n))
@@ -1416,23 +1427,26 @@ def api_paper(b: PaperIn):
     # strict_pool 不传 trap 的补充口径，只反映用户所选范围的真实题量。
     pool = db.count_paper_pool(b.module, b.kaodian, trap=b.trap,
                                target=b.target, paper=b.paper, year=b.year)
-    return {"ids": ids, "requested": n, "returned": len(ids), "strict_pool": pool}
+    return {"ids": ids, "requested": n, "returned": len(ids), "strict_pool": pool,
+            **_empty_pool_extra(ids)}
 
 
 @app.post("/api/paper/adaptive")
 def api_paper_adaptive(b: PaperIn):
     """自适应组卷：按掌握度加权抽题，弱项优先（功能 1.1）。"""
-    return {"ids": db.adaptive_paper(
+    ids = db.adaptive_paper(
         b.module, max(1, min(30, b.n)), b.kaodian,
-        target=b.target, paper=b.paper, year=b.year)}
+        target=b.target, paper=b.paper, year=b.year)
+    return {"ids": ids, **_empty_pool_extra(ids)}
 
 
 @app.post("/api/paper/sequential")
 def api_paper_sequential(b: PaperIn):
     """顺序组卷（功能 1.1 顺序模式）：按题目 id 升序。"""
-    return {"ids": db.sequential_paper(
+    ids = db.sequential_paper(
         b.module, b.kaodian, max(1, min(50, b.n)),
-        target=b.target, paper=b.paper, year=b.year)}
+        target=b.target, paper=b.paper, year=b.year)
+    return {"ids": ids, **_empty_pool_extra(ids)}
 
 
 # ---------------- 练习草稿（N1 断点续做） ----------------
@@ -2056,6 +2070,67 @@ def api_exam_targets():
     st = load_settings()
     return {"catalog": exam_targets.catalog(),
             "current": st.get("exam_targets") or exam_targets.default_targets()}
+
+
+# ---------------- EXAM-P0-002 个人留卷 / 开卷快照 / 首答报告 ----------------
+
+@app.get("/api/exam-reservations")
+def api_exam_reservations(include_released: int = 0):
+    return db.list_reservations(bool(include_released))
+
+
+class ReservationPreviewIn(BaseModel):
+    exam: str
+    module: str = ""
+    kaodian: str = ""
+    target: str = ""
+    paper: str = ""
+    year: str = ""
+
+
+@app.post("/api/exam-reservations/preview")
+def api_exam_reservations_preview(b: ReservationPreviewIn):
+    return db.reservation_preview(
+        b.exam, module=b.module, kaodian=b.kaodian,
+        target=b.target, paper=b.paper, year=b.year)
+
+
+class ReservationIn(BaseModel):
+    action: str = "reserve"       # reserve | release
+    exam: str
+    version: int | None = None
+
+
+@app.post("/api/exam-reservations")
+def api_exam_reservations_action(b: ReservationIn):
+    act = (b.action or "").strip().lower()
+    if act == "release":
+        return db.release_exam(b.exam, b.version)
+    if act == "reserve":
+        return db.reserve_exam(b.exam)
+    return {"ok": False, "error": "未知操作"}
+
+
+class ExamSessionOpenIn(BaseModel):
+    exam: str = ""
+    ids: list = []
+    title: str = ""
+    reservation: dict | None = None
+    legacy: bool = False
+
+
+@app.post("/api/exam-session/open")
+def api_exam_session_open(b: ExamSessionOpenIn):
+    return db.open_exam_session(
+        b.exam, b.ids, title=b.title, reservation=b.reservation, legacy=b.legacy)
+
+
+@app.get("/api/exam-session/{session_id}")
+def api_exam_session_get(session_id: str):
+    s = db.get_exam_session(session_id)
+    if not s:
+        raise HTTPException(404)
+    return s
 
 
 # ---------------- F6 错因标签 / F7 间隔复习 ----------------
@@ -3237,9 +3312,12 @@ def api_exam_paper(b: ExamPaperIn):
         minutes = 120 if n else 0
     else:
         minutes = max(10, round(n * 0.89)) if n else 0
+    pv = db.reservation_preview(b.exam)
     return {
         "ids": ids, "minutes": minutes, "name": b.exam,
         "origin": "paper", "source_label": "原卷 · 真题套卷",
+        "reserved_self": pv.get("reserved_self"),
+        "overlaps": pv.get("overlaps", []),
         **meta,
     }
 
@@ -3267,13 +3345,15 @@ def api_ce_paper():
     conn = db.connect()
     try:
         cur = conn.cursor()
+        protect_sql, protect_args = db.reservation_protect_sql(conn)
         ids: list[int] = []
         weights: dict[int, float] = {}
         short: list[str] = []
 
         def _take_from(where_sql: str, args: tuple, n: int) -> list[int]:
             rows = cur.execute(
-                f"SELECT id FROM documents WHERE {where_sql}", args).fetchall()
+                f"SELECT id FROM documents WHERE {where_sql}{protect_sql}",
+                tuple(args) + protect_args).fetchall()
             pool = [r[0] for r in rows]
             random.shuffle(pool)
             return pool[:n]
@@ -3284,15 +3364,17 @@ def api_ce_paper():
                 # 资料分析：按整篇材料抽（同材料小题连续），凑满 n 题
                 fp_rows = cur.execute(
                     "SELECT material_fp FROM documents "
-                    "WHERE module='资料分析' AND material_fp!='' "
+                    "WHERE module='资料分析' AND material_fp!=''"
+                    f"{protect_sql} "
                     "GROUP BY material_fp HAVING COUNT(*)>=5 "
-                    "ORDER BY RANDOM()").fetchall()
+                    "ORDER BY RANDOM()", protect_args).fetchall()
                 for (fp,) in fp_rows:
                     if len(taken) >= n:
                         break
                     sub = cur.execute(
-                        "SELECT id FROM documents WHERE material_fp=? ORDER BY id LIMIT 5",
-                        (fp,)).fetchall()
+                        "SELECT id FROM documents WHERE material_fp=?"
+                        f"{protect_sql} ORDER BY id LIMIT 5",
+                        (fp,) + protect_args).fetchall()
                     taken.extend(r[0] for r in sub)
                 taken = taken[:n]
             elif sub_spec:
@@ -3310,30 +3392,36 @@ def api_ce_paper():
                 for kd in kd_filter:
                     fp_rows = cur.execute(
                         "SELECT material_fp FROM documents "
-                        "WHERE module=? AND kaodian=? AND material_fp!='' "
+                        "WHERE module=? AND kaodian=? AND material_fp!=''"
+                        f"{protect_sql} "
                         "GROUP BY material_fp ORDER BY RANDOM() LIMIT 2",
-                        (module, kd)).fetchall()
+                        (module, kd) + protect_args).fetchall()
                     for (fp,) in fp_rows:
                         if len(taken) >= n:
                             break
                         sub = cur.execute(
-                            "SELECT id FROM documents WHERE material_fp=? ORDER BY id",
-                            (fp,)).fetchall()
+                            "SELECT id FROM documents WHERE material_fp=?"
+                            f"{protect_sql} ORDER BY id",
+                            (fp,) + protect_args).fetchall()
                         taken.extend(r[0] for r in sub)
                 # 单题补满（实验设计有4道单题）
                 if len(taken) < n:
                     placeholders = ",".join("?" * len(kd_filter))
                     single_rows = cur.execute(
                         f"SELECT id FROM documents WHERE module=? AND kaodian IN ({placeholders}) "
-                        "AND (material_fp='' OR material_fp IS NULL) ORDER BY RANDOM()",
-                        (module, *kd_filter)).fetchall()
+                        "AND (material_fp='' OR material_fp IS NULL)"
+                        f"{protect_sql} ORDER BY RANDOM()",
+                        (module, *kd_filter) + protect_args).fetchall()
                     taken.extend(r[0] for r in single_rows)
                 taken = taken[:n]
             else:
                 taken = _take_from("module=?", (module,), n)
 
             if len(taken) < n:
-                short.append(f"{module}（{len(taken)}/{n}）")
+                msg = f"{module}（{len(taken)}/{n}）"
+                if protect_sql:
+                    msg += " · 部分题被留卷排除"
+                short.append(msg)
             ids.extend(taken)
             for i in taken:
                 weights[i] = score
@@ -3345,6 +3433,7 @@ def api_ce_paper():
             "full_score": 150,
             "name": "事业单位C类·职测智能组卷",
             "short": short,
+            "blocked_by_reservations": bool(protect_sql and not ids),
         }
     finally:
         conn.close()

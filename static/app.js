@@ -777,6 +777,7 @@ function bindHomeCta(action) {
 ===================================================== */
 
 let facetsCache = null;
+const reservedAllowed = new Set();   // 已确认继续查看的留卷保护题（本次会话）
 const searchState = { q: "", module: "", daclass: "", region: "", year: "", page: 1 };
 
 async function renderSearch() {
@@ -828,7 +829,7 @@ async function renderSearch() {
           <a class="doc-item" data-id="${it.id}" href="#/doc/${it.id}">
             <span class="doc-kind ${esc(it.kind)}">${esc(it.kind || "文档")}</span>
             <div class="doc-main">
-              <div class="doc-title">${esc(it.title)}</div>
+              <div class="doc-title">${esc(it.title)}${it.reserved ? ` <span class="tag reserved-badge" style="color:var(--cinnabar);border-color:var(--cinnabar)">留卷保护</span>` : ""}</div>
               <div class="doc-sub">${esc([it.kaodian, it.region + " " + it.year, it.qid].filter(Boolean).join(" · "))}</div>
             </div>
             <span class="doc-open-hint">查看题目 <span aria-hidden="true">→</span></span>
@@ -901,6 +902,26 @@ async function renderDoc(id, tabName) {
   const mySeq = navSeq;
   const doc = await api(`/api/doc/${id}`);
   if (mySeq !== navSeq) return;   // 已切到别的页面，丢弃本次渲染
+  // EXAM-P0-002：受留卷保护的题打开前提示，用户可继续查看或返回题库
+  if (doc.reserved && !reservedAllowed.has(Number(id))) {
+    view.innerHTML = `
+      <div class="panel rise" style="max-width:640px;margin:30px auto;text-align:center">
+        <h3 style="color:var(--cinnabar)">该题属于留卷保护范围</h3>
+        <p style="color:var(--ink-2);line-height:1.8">当前账号已留卷：${esc((doc.reserved_exams || []).join("、") || "有效留卷")}。为避免提前泄露留卷内容，系统在组卷/补题/模板中已排除这些题；你仍可继续查看本题，或返回题库。</p>
+        <div style="display:flex;gap:10px;justify-content:center;margin-top:14px">
+          <button class="btn btn-primary" id="reservedContinue">继续查看</button>
+          <button class="btn" id="reservedBack">返回题库</button>
+        </div>
+      </div>`;
+    $("#reservedContinue").onclick = () => {
+      reservedAllowed.add(Number(id));
+      renderDoc(id, tabName);
+    };
+    $("#reservedBack").onclick = () => {
+      if (history.length > 1) history.back(); else location.hash = "#/search";
+    };
+    return;
+  }
   const d = doc.data;
   const isZhenti = doc.kind === "真题";
   const tab = isZhenti ? tabName : "didao";
@@ -2317,7 +2338,22 @@ async function renderPaper(auto = "") {
             <button class="btn btn-primary" id="examStart" disabled>开始整卷</button>
           </div>
           <div id="examMeta" class="target-hint" style="color:var(--ink-2);margin-top:6px"></div>
+          <div id="examPreview" class="target-hint" style="color:var(--ink-2);margin-top:4px"></div>
+          <div class="cfg-inline" id="examReserveRow" style="margin-top:6px">
+            <button class="btn btn-sm" id="examReserve" type="button">留作模考</button>
+            <button class="btn btn-sm" id="examRelease" type="button" style="display:none">解除留卷</button>
+            <span id="reserveMsg" role="status" aria-live="polite" style="font-size:calc(12.5px * var(--fs));color:var(--ink-3)"></span>
+          </div>
           <div id="examMsg" role="status" aria-live="polite" style="font-size:calc(13px * var(--fs));color:var(--ink-3);margin-top:4px"></div>
+        </div>
+      </div>
+    </div>
+    <div class="panel rise rise-2">
+      <div class="speed-config">
+        <div class="cfg-group">
+          <div class="cfg-label">我的留卷（同账号唯一有效；跨卷避重只对当前账号生效）</div>
+          <div id="reserveList" style="font-size:calc(13px * var(--fs));color:var(--ink-2);line-height:1.9">加载中…</div>
+          <div id="reserveListMsg" role="status" aria-live="polite" style="font-size:calc(12.5px * var(--fs));color:var(--amber);margin-top:4px"></div>
         </div>
       </div>
     </div>
@@ -2386,11 +2422,13 @@ async function renderPaper(auto = "") {
   const saveExamFilter = () => {
     try { localStorage.setItem(FILTER_KEY, JSON.stringify(examFilter)); } catch (e) {}
   };
+  let previewSeq = 0;
+  let examPreview = null;
   const updateExamMeta = () => {
     const sel = $("#examSel"), meta = $("#examMeta");
     if (!meta) return;
     const it = examItemMap[sel.value];
-    if (!it) { meta.textContent = ""; return; }
+    if (!it) { meta.textContent = ""; loadExamPreview(); return; }
     const bits = [
       it.year ? `${it.year} 年` : "年度未标注",
       it.target_name + (it.paper_name ? ` · ${it.paper_name}` : ""),
@@ -2399,7 +2437,126 @@ async function renderPaper(auto = "") {
       `规则来源：${it.rule_source || "待核对"}`,
     ];
     meta.textContent = bits.join(" · ") + (it.note ? ` · ${it.note}` : "");
+    loadExamPreview();
   };
+  const renderExamPreview = (p) => {
+    const el = $("#examPreview");
+    if (!el) return;
+    if (!p || !p.ok) {
+      el.textContent = "";
+      const rb = $("#examRelease"); if (rb) rb.style.display = "none";
+      return;
+    }
+    const bits = [
+      `本题已答同题 ${p.answered_same}`, `仅同材料 ${p.only_material}`,
+      `标识不全 ${p.missing_identifier}`, `独立首答 ${p.no_record}`,
+      `留卷排除 ${p.reserved_excluded}`, `剩余候选 ${p.remaining_candidates}`,
+      `完整性：已收录 ${p.c ?? p.total}${p.expected ? ` / 规则 ${p.expected}` : " / 规则待核对"}`,
+    ];
+    let txt = bits.join(" · ");
+    if (p.reserved_self) txt += ` · 已留卷（v${p.reserved_self.version}）`;
+    if (p.overlaps && p.overlaps.length) {
+      txt += " · 与其他留卷重合：" + p.overlaps.map(o =>
+        `《${o.exam}》${o.total} 题（同题 ${o.same_qid}/同材料 ${o.same_material}）`).join("；");
+    }
+    el.textContent = txt;
+    const rb = $("#examRelease");
+    if (rb) {
+      rb.style.display = p.reserved_self ? "" : "none";
+      if (p.reserved_self) rb.dataset.version = String(p.reserved_self.version);
+    }
+  };
+  const loadExamPreview = async () => {
+    const sel = $("#examSel");
+    const exam = sel ? sel.value : "";
+    const seq = ++previewSeq;
+    if (!exam) { examPreview = null; renderExamPreview(null); return; }
+    try {
+      const p = await api("/api/exam-reservations/preview", { exam });
+      if (seq !== previewSeq || !$("#examPreview")) return;
+      examPreview = p;
+      renderExamPreview(p);
+    } catch (e) {
+      if (seq !== previewSeq) return;
+      examPreview = null;
+      renderExamPreview(null);
+    }
+  };
+  const renderReserveList = (items) => {
+    const box = $("#reserveList");
+    if (!box) return;
+    if (!items || !items.length) {
+      box.innerHTML = `<span style="color:var(--ink-3)">暂无留卷。选择一套真题卷后点「留作模考」，即可保护该卷不被智能/顺序/随机/补题/模板/C类组卷提前抽到。</span>`;
+      return;
+    }
+    box.innerHTML = items.map(it => {
+      const miss = [];
+      if (it.missing_qids && it.missing_qids.length) miss.push(`失联题号 ${it.missing_qids.length}`);
+      if (it.missing_fps && it.missing_fps.length) miss.push(`失联材料 ${it.missing_fps.length}`);
+      return `<div class="reserve-row" data-exam="${esc(it.exam)}" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:4px 0;border-bottom:1px dashed var(--line)">
+        <b>${esc(it.exam)}</b>
+        <span class="tag">${esc(it.status_label)}</span>
+        <span style="color:var(--ink-3)">版本 v${it.version} · 快照 ${it.qids_count} 题号/${it.fps_count} 材料 · 当前卷 ${it.current_count} 题${it.current_exam && it.current_exam !== it.exam ? `（关联：${esc(it.current_exam)}）` : ""}${miss.length ? " · " + miss.join(" / ") : ""}</span>
+        <button class="btn btn-sm reserve-release" data-exam="${esc(it.exam)}" data-ver="${it.version}" style="margin-left:auto">解除</button>
+      </div>`;
+    }).join("");
+    $$(".reserve-release", box).forEach(b => b.onclick = async () => {
+      const ok = await confirmBox(`解除留卷《${b.dataset.exam}》？解除后该卷题目会重新进入组卷候选池。`);
+      if (!ok) return;
+      b.disabled = true;
+      try {
+        const r = await api("/api/exam-reservations", {
+          action: "release", exam: b.dataset.exam, version: +b.dataset.ver,
+        });
+        const msg = $("#reserveListMsg");
+        if (r && r.ok) {
+          if (msg) msg.textContent = r.released ? "已解除留卷" : "该留卷已解除";
+        } else if (msg) {
+          msg.textContent = r.error || "解除失败";
+        }
+      } catch (e) {
+        const msg = $("#reserveListMsg"); if (msg) msg.textContent = "解除失败：" + e.message;
+      }
+      loadReservationList();
+      loadExamPreview();
+    });
+  };
+  const loadReservationList = async () => {
+    try {
+      const r = await api("/api/exam-reservations");
+      if (!$("#reserveList")) return;
+      renderReserveList(r.items || []);
+    } catch (e) {
+      const box = $("#reserveList");
+      if (box) box.innerHTML = `<span style="color:var(--ink-3)">留卷列表加载失败</span>`;
+    }
+  };
+  const doReserveExam = async (action) => {
+    const exam = $("#examSel") ? $("#examSel").value : "";
+    if (!exam) return;
+    const msg = $("#reserveMsg");
+    try {
+      const payload = { action, exam };
+      if (action === "release") {
+        const ver = ($("#examRelease") && $("#examRelease").dataset.version) ||
+          (examPreview && examPreview.reserved_self && examPreview.reserved_self.version);
+        if (!ver) return;
+        payload.version = +ver;
+      }
+      const r = await api("/api/exam-reservations", payload);
+      if (msg) msg.textContent = r.ok
+        ? (action === "reserve" ? `已留作模考（v${r.item ? r.item.version : ""}）` : (r.released ? "已解除留卷" : "该留卷已解除"))
+        : (r.error || "操作失败");
+    } catch (e) {
+      if (msg) msg.textContent = "操作失败：" + e.message;
+    }
+    await loadReservationList();
+    await loadExamPreview();
+  };
+  const examReserveBtn = $("#examReserve");
+  if (examReserveBtn) examReserveBtn.onclick = () => doReserveExam("reserve");
+  const examReleaseBtn = $("#examRelease");
+  if (examReleaseBtn) examReleaseBtn.onclick = () => doReserveExam("release");
   const renderExamOptions = () => {
     const sel = $("#examSel");
     if (!sel) return;
@@ -2472,10 +2629,25 @@ async function renderPaper(auto = "") {
   };
   $("#examSel").onchange = updateExamMeta;
   loadExams();
-  $("#examStart").onclick = () => {
+  loadReservationList();
+  $("#examStart").onclick = async () => {
     const exam = $("#examSel").value;
     if (!exam) return;
-    try { sessionStorage.setItem("goshore_exam", JSON.stringify({ kind: "exam", exam })); } catch (e) {}
+    if (!examPreview || examPreview.exam !== exam) {
+      try { examPreview = await api("/api/exam-reservations/preview", { exam }); } catch (e) {}
+    }
+    if (examPreview && examPreview.overlaps && examPreview.overlaps.length) {
+      const txt = examPreview.overlaps.map(o =>
+        `《${o.exam}》重合 ${o.total} 题（同题 ${o.same_qid} / 同材料 ${o.same_material}）`).join("；");
+      const go = await confirmBox(`当前卷与其他留卷存在重合：${txt}。开始后将按原卷顺序作答，确定开始？`);
+      if (!go) return;
+    }
+    try {
+      sessionStorage.setItem("goshore_exam", JSON.stringify({
+        kind: "exam", exam,
+        reservation: examPreview && examPreview.reserved_self ? examPreview.reserved_self : null,
+      }));
+    } catch (e) {}
     location.hash = "#/exam";
   };
 
@@ -2557,7 +2729,7 @@ async function renderPaper(auto = "") {
         if (res.lack && res.lack.length) bits.push(`缺口：${res.lack.join("、")}`);
         if (!res.ok) {
           if (msg) msg.textContent = `${res.error || "模板生成失败"}${bits.length ? " · " + bits.join(" · ") : ""}`;
-          toast("当前目标 / 年度暂无可组卷题目");
+          toast(res.blocked_by_reservations ? "可用题已被留卷保护排除，未静默补回" : "当前目标 / 年度暂无可组卷题目");
           return;
         }
         if (!res.ids || !res.ids.length) {
@@ -2833,11 +3005,11 @@ async function renderPaper(auto = "") {
       const res = await api(path, payload);
       const hint = $("#genMsg");
       if (!res.ids.length) {
-        const emptyMsg = targetScope
+        const emptyMsg = res.reason || (targetScope
           ? "当前目标范围暂无可用真题：可切换目标、换模块或考点，或使用「拓展联考」做自定义训练（规则待核对）"
-          : "该范围内没有真题，换个模块或考点试试";
+          : "该范围内没有真题，换个模块或考点试试");
         if (hint) hint.textContent = emptyMsg;
-        return toast("该范围内没有真题");
+        return toast(res.blocked_by_reservations ? "可用题已被留卷保护排除" : "该范围内没有真题");
       }
       // 题量不足会由后端从题库逐级补真题（绝不 AI 生成），这里把补齐口径说清楚
       if (hint) {
@@ -2930,6 +3102,25 @@ async function runPaper(ids, opt = {}) {
   if (!container) { toast("当前页面没有答题区，请从练习中心进入"); return; }
   if (!docs.length) { if (container) container.innerHTML = `<div class="panel">题目加载失败</div>`; return; }
   const exam = !!opt.examMode;                          // 考场模式：延迟结算 + 标准化答题卡
+  /* EXAM-P0-002：开卷快照。续做草稿沿用原会话；旧草稿没有会话则标记 legacy 开新会话。 */
+  let runMeta = {};
+  if (exam) {
+    const ds = (draft && draft.state) || {};
+    let sessionId = ds.session_id || "";
+    const legacy = !!(ds.legacy || (resumeScope && !sessionId));
+    const examName = ds.exam || opt.exam || opt.title || "";
+    const reservation = ds.reservation || opt.reservation || null;
+    if (!sessionId) {
+      try {
+        const sr = await api("/api/exam-session/open", {
+          exam: examName, ids: docs.map(d => d.id),
+          title: opt.title || examName, reservation, legacy,
+        });
+        if (sr && sr.ok) sessionId = sr.session_id;
+      } catch (e) { /* 开卷快照失败不阻断作答；交卷时仍按无会话批量落库 */ }
+    }
+    runMeta = { session_id: sessionId, exam: examName, reservation, legacy };
+  }
   /* 草稿对齐：/api/docs/batch 会剔除已不存在的题，这里把 answers 按同样顺序对齐 */
   const align = draft ? draftAlign(ids, draft.state, docs.map(d => d.id)) : null;
   if (align && align.missing) toast(`有 ${align.missing} 题已不可用，已自动跳过`);
@@ -2957,12 +3148,12 @@ async function runPaper(ids, opt = {}) {
   const draftOn = DraftPaper.shouldDraft(docs.length, opt);
   if (draftOn) {
     DraftPaper.begin(resumeScope || draftScope(exam), opt.title || "本次练习",
-                     docs.map(d => d.id), draftStateOf(answers, marked, cur, deadline));
+                     docs.map(d => d.id), draftStateOf(answers, marked, cur, deadline, runMeta));
   }
   /** 把当前进度写进草稿（节流/心跳由 DraftPaper 内部处理） */
   function persist() {
     if (!draftOn) return;
-    DraftPaper.touch(draftStateOf(answers, marked, cur, deadline));
+    DraftPaper.touch(draftStateOf(answers, marked, cur, deadline, runMeta));
   }
 
   const body = container;
@@ -3179,6 +3370,8 @@ async function runPaper(ids, opt = {}) {
     persist();   // N1：翻题/重绘后记一次进度
   }
 
+  let lastReport = null;
+  let lastBatch = null;
   async function summary(auto = false) {
     if (finished) return; finished = true;
     clearInterval(timerH);
@@ -3198,12 +3391,23 @@ async function runPaper(ids, opt = {}) {
       }
       // 延迟结算（建议8）：按答题卡录入的答案统一判分 + 一次性批量落库（不再一题一判）
       const st = settleExam(docs, answers);
-      if (st.items.length) {
+      if (st.items.length || runMeta.session_id) {
         try {
-          const r = await api("/api/answer/batch", { items: st.items });
+          const r = await api("/api/answer/batch", {
+            items: st.items, session_id: runMeta.session_id || "",
+          });
+          lastBatch = r;
           if (r && r.annihilated && r.annihilated.length) toast(`错题歼灭 +${r.annihilated.length}`);
-        } catch (e) { /* 落库失败不阻断结算展示 */ }
+          if (r && r.reservation_released) toast("交卷成功，已自动解除对应留卷");
+        } catch (e) {
+          // 交卷失败：不清草稿、不丢本地判分，允许用户再次点交卷重试（服务端幂等）
+          finished = false;
+          if (deadline && Date.now() < deadline) timerH = setInterval(tick, 1000);
+          toast("交卷失败，已保留草稿与本地判分，请点「交卷」重试", 6000);
+          return;
+        }
       }
+      lastReport = (lastBatch && lastBatch.report) || null;
     }
     DraftPaper.clear();   // N1：交卷结算完成 → 清草稿，首页不再提示「继续上次」
     renderSummary(auto);
@@ -3284,11 +3488,16 @@ async function runPaper(ids, opt = {}) {
         </div>
         ${unDone ? `<p style="color:var(--cinnabar);font-weight:600">⚠ 未作答 ${unDone} 题——实战中没做与做错同样不得分</p>` : ""}
         ${ungraded ? `<p style="color:var(--amber);font-weight:600">⏳ ${ungraded} 题题库答案待补，已保留作答但不计对错、不计入正确率与错题本</p>` : ""}
+        ${FirstAnswerReport.html(lastReport)}
         <div class="mod-bars" style="text-align:left;margin-top:14px">${modRows}</div>
         ${paceHtml}
         ${wrongIdx.length ? `<p style="color:var(--ink-2)">答错 ${wrongIdx.length} 道：${wrongIdx.map(i => `第 ${i + 1} 题`).join("、")}，已自动收入错题本</p>` : (unDone ? "" : ungraded ? `<p style="color:var(--bamboo)">已判分题目全对；待补题未计入。</p>` : `<p style="color:var(--bamboo)">全对，漂亮。</p>`)}
-        <button class="btn btn-primary" id="rePaper">再组一卷</button>
-        <button class="btn" id="backHome">回到今日</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
+          <button class="btn btn-primary" id="rePaper">再组一卷</button>
+          ${lastReport && lastReport.first_wrong_ids && lastReport.first_wrong_ids.length ? `<button class="btn" id="reviewFirstWrong">复盘 ${lastReport.first_wrong_ids.length} 道首答错题</button>` : ""}
+          ${opt.exam ? `<button class="btn" id="anotherPaper">换材料再练</button>` : ""}
+          <button class="btn" id="backHome">回到今日</button>
+        </div>
       </div>
       <div class="doc-list">
         ${docs.map((doc, i) => `
@@ -3309,6 +3518,43 @@ async function runPaper(ids, opt = {}) {
       exitFullscreen();
       document.body.classList.remove("exam-mode");
       location.hash = opt.exitHash || "#/home";
+    };
+    const rfw = $("#reviewFirstWrong");
+    if (rfw) rfw.onclick = () => {
+      const ids = (lastReport && lastReport.first_wrong_ids) || [];
+      if (!ids.length) return;
+      exitFullscreen();
+      document.body.classList.remove("exam-mode");
+      runPaper(ids.slice(), {
+        title: `首答错题复盘（${ids.length} 题）`, container: body,
+        exitHash: opt.exitHash,
+      });
+    };
+    const ap = $("#anotherPaper");
+    if (ap) ap.onclick = async () => {
+      ap.disabled = true;
+      try {
+        const params = new URLSearchParams();
+        if (opt.target) params.set("target", opt.target);
+        if (opt.year) params.set("year", opt.year);
+        if (opt.paper) params.set("paper", opt.paper);
+        params.set("limit", "50");
+        const lr = await api("/api/exams?" + params.toString());
+        const cand = (lr.items || []).find(e => e.exam !== opt.exam);
+        if (!cand) { toast("当前范围暂无另一套可用原卷"); return; }
+        const pr = await api("/api/exam-paper", { exam: cand.exam });
+        if (!pr.ids || !pr.ids.length) { toast("该套卷暂无可用题目"); return; }
+        runPaper(pr.ids, {
+          title: pr.name, minutes: pr.minutes, exam: pr.name,
+          target: pr.target, paper: pr.paper, year: pr.year,
+          container: body, exitHash: opt.exitHash,
+          examMode: true, fullscreen: true, onRestart: opt.onRestart,
+        });
+      } catch (e) {
+        toast("换卷失败：" + e.message);
+      } finally {
+        if (ap.isConnected) ap.disabled = false;
+      }
     };
     $$(".doc-item", body).forEach(el => el.onclick = () => {
       const doc = docs[+el.dataset.i];
@@ -3377,7 +3623,10 @@ async function renderExam() {
       r = await api("/api/exam-paper", { exam: spec.exam });
     }
     if (!r.ids || !r.ids.length) {
-      $("#examBody").innerHTML = `<div class="panel" style="text-align:center;padding:40px">题库题量不足，无法组卷</div>`;
+      const msg = r.blocked_by_reservations
+        ? "可用真题已被留卷保护排除，未静默补回；请先在「我的留卷」解除对应套卷后重试"
+        : "题库题量不足，无法组卷";
+      $("#examBody").innerHTML = `<div class="panel" style="text-align:center;padding:40px">${esc(msg)}</div>`;
       return;
     }
     const t = $("#examTitle");
@@ -3396,6 +3645,9 @@ async function renderExam() {
       fullScore: r.full_score || 0,
       container: $("#examBody"),
       exitHash: "#/paper",
+      exam: spec.kind === "exam" ? (spec.exam || r.name) : r.name,
+      reservation: spec.reservation || r.reserved_self || null,
+      target: r.target || "", paper: r.paper || "", year: r.year || "",
       examMode: true,        // 2.4 考场模式：答题卡 + 延迟结算
       fullscreen: true,      // 桌面端全屏
       onRestart: startPaper,   // 再组一卷：留在考试页重抽
