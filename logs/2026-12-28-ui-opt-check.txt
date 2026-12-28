@@ -1,0 +1,24 @@
+﻿--- node --check ---
+static/app.js exit=0
+static/m/m.js exit=0
+static/shared/core.js exit=0
+static/shared/layout.js exit=0
+--- check_door_focus ---
+✓ check_door_focus：28 项断言全通过（每日一题可选热身 + 速记条关闭焦点）
+exit=0
+--- check_appearance ---
+N5/N4 共享块来自 static/shared/core.js（2 个前端共用）
+共 177 条断言
+✓ N5/N4 外观偏好校验全部通过：主题三态、跟随系统、字号四档与旧值迁移、全站 --fs 缩放、双端一致。
+--- ruff (本轮改动文件) ---
+All checks passed!
+exit=0
+   --> scripts\e2e_mobile.py:668:33
+    --> scripts\e2e_mobile.py:1217:34
+Found 2 errors.
+--- contrast (WCAG) ---
+light m ink-3/paper 4.94
+light m ink-3/panel 5.34
+light desktop ink-3/paper 5.03
+dark m ink-3/paper 5.9
+dark m ink-3/panel 5.57
