@@ -40,9 +40,13 @@ def _ref(task_id: str) -> str:
 def test_asset_validation_and_original_isolation():
     info = local_topics.validate_asset()
     assert info["ok"] and info["source_type"] == "original_simulation"
-    assert info["topics"] == 3 and info["tasks"] == 12 and info["items"] == 48
+    # EXAM-P2-001：在三个首批专题上接续五个扩展专题（v2.0）
+    assert info["topics"] == 8 and info["tasks"] == 17 and info["items"] == 68
     topics = local_topics.list_topics()
-    assert {t["id"] for t in topics} == {"rural_waste", "farmland", "tourism"}
+    ids = {t["id"] for t in topics}
+    assert {"rural_waste", "farmland", "tourism"} <= ids
+    assert {"grassland", "cold_chain", "new_energy", "port_service",
+            "public_service"} <= ids
     for topic in topics:
         assert topic["source"]["source_type"] == "original_simulation"
         assert "官方" not in topic["source"]["title"]

@@ -16,7 +16,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, plan_service, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, topics_service, variant, wordfill, xingce_notes, zy_notes
+from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, interview_flow, interview_session, kb, knowledge, note_weak, ocr, plan_service, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, topics_service, variant, wordfill, xingce_notes, zy_notes
 
 # 运行路径（Java 注入）
 _DB_PATH: Path = Path("")
@@ -1043,6 +1043,37 @@ class _Handler(BaseHTTPRequestHandler):
                     limit=_lim, offset=_off))
             elif path == "/api/ability/radar":
                 self._json({"items": db.ability_radar()})
+            elif path == "/api/interview/scenarios":
+                self._json({
+                    "items": interview_session.scenario_list(),
+                    "rounds_planned": interview_session.ROUNDS_PLANNED,
+                    "weights": interview_session.SCORE_WEIGHTS,
+                    "version": interview_session.SCENARIO_VERSION})
+            elif path == "/api/interview/sessions":
+                self._json(db.list_interview_sessions())
+            elif path.startswith("/api/interview/session/"):
+                sid = path[len("/api/interview/session/"):].strip("/")
+                if not sid:
+                    self._err(404)
+                else:
+                    try:
+                        self._json(interview_flow.get(sid))
+                    except interview_flow.FlowError as e:
+                        self._err(e.status, str(e))
+            elif path == "/api/topics/sample-check":
+                self._json(topics_service.sample_check())
+            elif path == "/api/exam-year-options":
+                _t = q("target") or "guokao"
+                self._json({
+                    "target": _t, "paper": q("paper"),
+                    "items": exam_targets.year_options(_t, q("paper")),
+                    "registry": dict(exam_targets.YEAR_STATUS_LABELS),
+                    "region_note": exam_targets.REGION_NOTE})
+            elif path == "/api/exam-year-preview":
+                self._json(exam_targets.paper_preview(
+                    q("target") or "guokao", q("paper"), q("year")))
+            elif path == "/api/exam-config/versions":
+                self._json({"items": db.list_exam_config_versions()})
             elif path == "/api/interview/questions":
                 self._json({
                     "items": db.list_interview_questions(q("category")),
@@ -1652,6 +1683,59 @@ class _Handler(BaseHTTPRequestHandler):
                 with _lock:
                     res = db.record_plan_events(b.get("events") or [])
                 self._json(res)
+            elif path == "/api/exam-config/versions":
+                restore = int(b.get("restore") or 0)
+                if restore:
+                    ver = db.get_exam_config_version(restore)
+                    payload = (ver or {}).get("payload") or {}
+                    if not ver or payload.get("exam_targets") is None:
+                        self._err(404, "版本不存在或缺少目标配置")
+                    else:
+                        norm = exam_targets.normalize_targets(
+                            payload.get("exam_targets"))
+                        _mobile_save_settings({"exam_targets": norm})
+                        self._json({"ok": True, "restored": restore,
+                                    "exam_targets": norm})
+                else:
+                    st = _mobile_load_settings()
+                    self._json({"ok": True, "version": db.exam_config_version_save(
+                        {"exam_targets": st.get("exam_targets") or {}},
+                        str(b.get("note") or ""))})
+            elif path == "/api/interview/session":
+                try:
+                    self._json(interview_flow.start(
+                        str(b.get("scenario") or ""), str(b.get("sid") or "")))
+                except interview_flow.FlowError as e:
+                    self._err(e.status, str(e))
+            elif path.startswith("/api/interview/session/") and path.endswith(
+                    ("/answer", "/score", "/retell", "/finish")):
+                rest = path[len("/api/interview/session/"):]
+                sid, _, action = rest.rpartition("/")
+                try:
+                    if action == "answer":
+                        out = interview_flow.answer(
+                            sid, int(b.get("round_no") or 0),
+                            str(b.get("answer") or ""),
+                            str(b.get("submit_key") or ""))
+                    elif action == "score":
+                        out = interview_flow.score(
+                            sid, int(b.get("round_no") or 0),
+                            float(b.get("content") or 0),
+                            float(b.get("logic") or 0),
+                            float(b.get("express") or 0),
+                            str(b.get("comment") or ""),
+                            str(b.get("kind") or "answer"),
+                            int(b.get("attempt") or 1))
+                    elif action == "retell":
+                        out = interview_flow.retell(
+                            sid, int(b.get("round_no") or 0),
+                            str(b.get("answer") or ""),
+                            str(b.get("submit_key") or ""))
+                    else:
+                        out = interview_flow.finish(sid)
+                    self._json(out)
+                except interview_flow.FlowError as e:
+                    self._err(e.status, str(e))
             elif path == "/api/interview/grade":
                 self._interview_grade(b)
             elif path == "/api/topics/drafts":

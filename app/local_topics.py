@@ -180,6 +180,23 @@ def _validate_topic(topic: dict) -> None:
             total += float(it["full"])
         if abs(total - full_score) > _SCORE_EPS:
             raise LocalTopicError(f"{tag} 评分项合计 {total:g} != {full_score:g}")
+    calcs = topic.get("calc") or []
+    if not isinstance(calcs, list):
+        raise LocalTopicError(f"{tid} calc 必须是数组")
+    seen_calc: set[str] = set()
+    for c in calcs:
+        _validate_calc(c, tid)
+        cid = _text(c["id"])
+        if cid in seen_calc:
+            raise LocalTopicError(f"{tid} calc.id 重复：{cid}")
+        seen_calc.add(cid)
+    iv = topic.get("interview")
+    if iv is not None:
+        if not isinstance(iv, dict):
+            raise LocalTopicError(f"{tid} interview 必须是对象")
+        _check_text(iv.get("question"), f"{tid} interview.question")
+        if not isinstance(iv.get("followups") or [], list):
+            raise LocalTopicError(f"{tid} interview.followups 必须是数组")
 
 
 @lru_cache(maxsize=8)
@@ -220,12 +237,14 @@ def validate_asset() -> dict:
     """显式校验资产（测试/CI/双端发布前检查）。"""
     data = load_asset()
     tasks = [t for topic in data["topics"] for t in topic["tasks"]]
+    calcs = [c for topic in data["topics"] for c in topic.get("calc") or []]
     return {
         "ok": True,
         "version": data.get("version", ""),
         "topics": len(data["topics"]),
         "tasks": len(tasks),
         "items": sum(len(t["items"]) for t in tasks),
+        "calc": len(calcs),
         "source_type": data.get("source_type"),
     }
 
@@ -268,6 +287,125 @@ def find_tasks_by_capability(capability: str, exclude_topic_id: str = "") -> lis
     return out
 
 
+# ---------------- 计算题逐题复算（EXAM-P2-001） ----------------
+
+CALC_KINDS = {"weighted_rate", "loss_diff", "pp_change", "weighted_mean",
+              "union_coverage"}
+
+
+def _fmt(v: float) -> str:
+    return f"{round(float(v), 2):g}"
+
+
+def recompute_calc(item: dict) -> dict:
+    """按输入重算计算题，返回数值、展示口径与复算步骤。"""
+    kind = _text(item.get("kind"))
+    inputs = item.get("inputs") or {}
+    out = {
+        "id": item.get("id", ""), "kind": kind,
+        "question": item.get("question", ""), "inputs": copy.deepcopy(inputs),
+        "steps": [str(s) for s in item.get("steps") or []],
+        "ok": False, "value": None, "display": "", "extras": {},
+    }
+    try:
+        if kind == "weighted_rate":
+            parts = inputs.get("parts") or []
+            total = sum(float(p["count"]) for p in parts)
+            alive = sum(float(p["count"]) * float(p["rate"]) for p in parts)
+            v = alive / total * 100
+            naive = sum(float(p["rate"]) for p in parts) / len(parts) * 100
+            out.update(value=round(v, 2), display=f"{_fmt(v)}%",
+                       extras={"total": _fmt(total), "alive": _fmt(alive),
+                               "naive_avg": round(naive, 2)})
+        elif kind == "loss_diff":
+            parts = inputs.get("parts") or []
+            amounts = [float(p["count"]) * float(p["rate"]) for p in parts]
+            v = amounts[0] - amounts[1]
+            out.update(value=round(v, 2), display=f"{_fmt(v)} 吨",
+                       extras={"amounts": [round(a, 2) for a in amounts]})
+            if len(parts) == 2:
+                rate_pp = (float(parts[0]["rate"]) - float(parts[1]["rate"])) * 100
+                drop = (amounts[0] - amounts[1]) / amounts[0] * 100
+                out["extras"].update({"rate_diff_pp": round(rate_pp, 2),
+                                      "amount_drop_pct": round(drop, 2)})
+        elif kind == "pp_change":
+            a, b = inputs.get("a") or {}, inputs.get("b") or {}
+            ap = float(a["num"]) / float(a["den"]) * 100
+            bp = float(b["num"]) / float(b["den"]) * 100
+            v = bp - ap
+            word = "下降" if v < 0 else "上升"
+            out.update(value=round(v, 2), display=f"{word} {_fmt(abs(v))} 个百分点",
+                       extras={"a_pct": round(ap, 2), "b_pct": round(bp, 2)})
+        elif kind == "weighted_mean":
+            parts = inputs.get("parts") or []
+            total = sum(float(p["count"]) for p in parts)
+            total_min = sum(float(p["count"]) * float(p["mean"]) for p in parts)
+            v = total_min / total
+            out.update(value=round(v, 2), display=f"{_fmt(v)} 分钟",
+                       extras={"count": _fmt(total)})
+            prev = inputs.get("prev_mean")
+            if prev:
+                out["extras"]["drop_pct"] = round(
+                    (float(prev) - v) / float(prev) * 100, 2)
+        elif kind == "union_coverage":
+            total = float(inputs["total"])
+            a, b = float(inputs["a"]), float(inputs["b"])
+            both = float(inputs["both"])
+            covered = a + b - both
+            v = covered / total * 100
+            out.update(value=round(v, 2), display=f"{_fmt(v)}%",
+                       extras={"covered": _fmt(covered),
+                               "uncovered": _fmt(total - covered)})
+        else:
+            out["reason"] = f"未知计算类型：{kind}"
+            return out
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        out["reason"] = f"输入不完整：{exc}"
+        return out
+    out["ok"] = True
+    return out
+
+
+def public_calc(item: dict) -> dict:
+    calc = recompute_calc(item)
+    calc["expect"] = dict(item.get("expect") or {})
+    return calc
+
+
+def _validate_calc(item, tid: str) -> None:
+    if not isinstance(item, dict):
+        raise LocalTopicError(f"{tid} calc 不是对象")
+    _check_text(item.get("id"), f"{tid} calc.id")
+    kind = _text(item.get("kind"))
+    if kind not in CALC_KINDS:
+        raise LocalTopicError(f"{tid} calc.kind={kind!r} 不在 {sorted(CALC_KINDS)}")
+    _check_text(item.get("question"), f"{tid} calc 的 question")
+    if not item.get("steps"):
+        raise LocalTopicError(f"{tid} calc 缺 steps（复算步骤）")
+    expect = item.get("expect")
+    if not isinstance(expect, dict):
+        raise LocalTopicError(f"{tid} calc 缺 expect")
+    calc = recompute_calc(item)
+    if not calc["ok"]:
+        raise LocalTopicError(f"{tid} calc 无法重算：{calc.get('reason')}")
+    try:
+        want = float(expect.get("value"))
+    except (TypeError, ValueError):
+        raise LocalTopicError(f"{tid} calc.expect.value 必须是数字")
+    if abs(want - float(calc["value"])) > 1e-6:
+        raise LocalTopicError(
+            f"{tid} calc 期望 {want:g} 与重算 {calc['value']:g} 不一致")
+    text = _check_text(expect.get("text"), f"{tid} calc.expect.text")
+    if calc["display"].replace(" ", "") not in text.replace(" ", ""):
+        raise LocalTopicError(
+            f"{tid} calc 期望文本 {text!r} 不含重算口径 {calc['display']!r}")
+    for key, val in (expect.get("extras") or {}).items():
+        got = (calc.get("extras") or {}).get(key)
+        if got is None or abs(float(got) - float(val)) > 1e-6:
+            raise LocalTopicError(
+                f"{tid} calc 附加项 {key} 期望 {val} 与重算 {got} 不一致")
+
+
 def public_task(task: dict, include_reference: bool = False) -> dict:
     items = []
     for it in task.get("items") or []:
@@ -307,6 +445,8 @@ def public_topic(topic: dict, include_reference: bool = False) -> dict:
             "title": material.get("title", ""),
             "paragraphs": [dict(p) for p in material.get("paragraphs") or []],
         },
+        "calc": [public_calc(c) for c in topic.get("calc") or []],
+        "interview": dict(topic.get("interview") or {}),
         "tasks": [public_task(t, include_reference) for t in topic.get("tasks") or []],
     }
 

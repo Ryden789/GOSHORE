@@ -37,6 +37,7 @@ PERSONAL_TABLES = [
     "formula_rounds", "formula_items",
     "doubts", "explain_cache",
     "my_documents", "doc_overrides", "shizheng_quiz",
+    "interview_sessions", "interview_rounds", "exam_config_versions",
 ]
 
 

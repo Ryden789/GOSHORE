@@ -46,6 +46,8 @@ from . import (
     formula_drill,
     importer,
     interview,
+    interview_flow,
+    interview_session,
     kb,
     knowledge,
     logging_setup,
@@ -2318,6 +2320,52 @@ def api_exam_template(b: ExamTemplateIn):
     return db.template_paper(key=b.key)
 
 
+@app.get("/api/exam-year-options")
+def api_exam_year_options(target: str = "", paper: str = ""):
+    """年度核对：每个年度的状态、待核字段与实际样本年（EXAM-P2-001 C08）。"""
+    t = target or "guokao"
+    return {
+        "target": t, "paper": paper,
+        "items": exam_targets.year_options(t, paper),
+        "registry": dict(exam_targets.YEAR_STATUS_LABELS),
+        "region_note": exam_targets.REGION_NOTE,
+    }
+
+
+@app.get("/api/exam-year-preview")
+def api_exam_year_preview(target: str = "", paper: str = "", year: str = ""):
+    return exam_targets.paper_preview(target or "guokao", paper, year)
+
+
+class ExamConfigVersionIn(BaseModel):
+    note: str = ""
+    restore: int = 0
+
+
+@app.get("/api/exam-config/versions")
+def api_exam_config_versions():
+    return {"items": db.list_exam_config_versions()}
+
+
+@app.post("/api/exam-config/versions")
+def api_exam_config_versions_save(b: ExamConfigVersionIn):
+    """保存当前目标配置快照；传 restore 时恢复指定快照（C10 恢复旧配置）。"""
+    if b.restore:
+        ver = db.get_exam_config_version(int(b.restore))
+        if not ver:
+            raise HTTPException(404, "版本不存在")
+        payload = ver.get("payload") or {}
+        if payload.get("exam_targets") is None:
+            raise HTTPException(400, "该快照不含目标配置")
+        norm = exam_targets.normalize_targets(payload.get("exam_targets"))
+        save_settings({"exam_targets": norm})
+        return {"ok": True, "restored": int(b.restore), "exam_targets": norm}
+    settings = load_settings()
+    ver = db.exam_config_version_save(
+        {"exam_targets": settings.get("exam_targets") or {}}, b.note)
+    return {"ok": True, "version": ver}
+
+
 # ---------------- 就地跳下一题 / 学习时长 ----------------
 
 @app.get("/api/next-doc/{doc_id}")
@@ -3275,6 +3323,11 @@ def api_topic_history(task_id: str = "", topic_id: str = "", limit: int = 50):
     return topics_service.topic_history(task_id, topic_id, limit)
 
 
+@app.get("/api/topics/sample-check")
+def api_topics_sample_check():
+    return topics_service.sample_check()
+
+
 @app.get("/api/topics/{topic_id}")
 def api_topic_detail(topic_id: str):
     out = topics_service.topic_detail(topic_id, load_settings())
@@ -3370,6 +3423,90 @@ async def api_interview_grade(b: InterviewGradeIn):
             yield _sse({"type": "error", "text": "点评未返回内容，请重试"})
 
     return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+# ---------------- 面试追问会话（EXAM-P2-001） ----------------
+
+class InterviewSessionIn(BaseModel):
+    scenario: str
+    sid: str = ""
+
+
+class InterviewAnswerIn(BaseModel):
+    round_no: int = 0
+    answer: str
+    submit_key: str = ""
+    think_ms: int = 0
+    answer_ms: int = 0
+
+
+class InterviewScoreIn(BaseModel):
+    round_no: int = 0
+    content: float = 0
+    logic: float = 0
+    express: float = 0
+    comment: str = ""
+    kind: str = "answer"
+    attempt: int = 1
+
+
+class InterviewRetellIn(BaseModel):
+    round_no: int = 0
+    answer: str = ""
+    submit_key: str = ""
+
+
+def _iv_call(fn, *args):
+    try:
+        return fn(*args)
+    except interview_flow.FlowError as e:
+        raise HTTPException(e.status, str(e))
+
+
+@app.get("/api/interview/scenarios")
+def api_interview_scenarios():
+    return {
+        "items": interview_session.scenario_list(),
+        "rounds_planned": interview_session.ROUNDS_PLANNED,
+        "weights": interview_session.SCORE_WEIGHTS,
+        "version": interview_session.SCENARIO_VERSION,
+    }
+
+
+@app.post("/api/interview/session")
+def api_interview_session_start(b: InterviewSessionIn):
+    return _iv_call(interview_flow.start, b.scenario, b.sid)
+
+
+@app.get("/api/interview/sessions")
+def api_interview_sessions():
+    return db.list_interview_sessions()
+
+
+@app.get("/api/interview/session/{sid}")
+def api_interview_session_get(sid: str):
+    return _iv_call(interview_flow.get, sid)
+
+
+@app.post("/api/interview/session/{sid}/answer")
+def api_interview_session_answer(sid: str, b: InterviewAnswerIn):
+    return _iv_call(interview_flow.answer, sid, b.round_no, b.answer, b.submit_key)
+
+
+@app.post("/api/interview/session/{sid}/score")
+def api_interview_session_score(sid: str, b: InterviewScoreIn):
+    return _iv_call(interview_flow.score, sid, b.round_no, b.content, b.logic,
+                    b.express, b.comment, b.kind, b.attempt)
+
+
+@app.post("/api/interview/session/{sid}/retell")
+def api_interview_session_retell(sid: str, b: InterviewRetellIn):
+    return _iv_call(interview_flow.retell, sid, b.round_no, b.answer, b.submit_key)
+
+
+@app.post("/api/interview/session/{sid}/finish")
+def api_interview_session_finish(sid: str):
+    return _iv_call(interview_flow.finish, sid)
 
 
 @app.get("/api/essay/history")

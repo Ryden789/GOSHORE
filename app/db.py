@@ -409,7 +409,7 @@ SCHEMA = SHARED_SCHEMA + PERSONAL_SCHEMA
 _QID_OF_DOC = "(SELECT qid FROM documents WHERE id=?)"
 
 # 当前 schema 版本号（每次新增迁移步骤时 +1）
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 # ---------------- 桌面端「题库 / 个人库」拆分模式 ----------------
@@ -739,7 +739,7 @@ def snapshot_to(dest: Path | str) -> None:
 
 # 个人库最新 schema 版本，必须与 `_migrate()` 最后一步写入的值一致
 # （tests/test_personal_db_init.py::test_schema_version_constant_matches_migrate 守住）。
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 _personal_init_locks: dict[str, threading.Lock] = {}
 _personal_init_guard = threading.Lock()
@@ -1663,6 +1663,15 @@ def _migrate(conn: sqlite3.Connection) -> None:
         _migrate_legacy_study_plan(conn)
         conn.execute(
             "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','17')"
+        )
+        conn.commit()
+
+    if v < 18:
+        # v18: EXAM-P2-001 面试追问会话（interview_sessions / interview_rounds）
+        # 与年度配置版本（exam_config_versions）。只新增表，旧单题记录保留。
+        _ensure_interview_session_tables(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','18')"
         )
         conn.commit()
 
@@ -4893,7 +4902,7 @@ def template_paper(key: str = "", target: str = "", paper: str = "",
     """
     target_year = ""
     if target:
-        cfg = exam_targets.template_for(target, paper, year)
+        cfg = exam_targets.paper_preview(target, paper, year)
         if not cfg.get("ok"):
             return cfg
         paper = cfg["paper"]
@@ -4996,6 +5005,9 @@ def template_paper(key: str = "", target: str = "", paper: str = "",
         "rule_source": cfg.get("rule_source", ""),
         "verified": bool(cfg.get("verified", True)),
         "unverified": list(cfg.get("unverified", [])),
+        "unverified_fields": list(cfg.get("unverified_fields") or []),
+        "sample_year": cfg.get("sample_year", ""),
+        "actual_year": cfg.get("actual_year", cfg.get("year", "")),
         "note": cfg.get("note", ""),
         "origin": "mock",
         "source_label": "模拟组卷 · 题库真题按配比抽取",
@@ -7206,6 +7218,305 @@ def interview_stats() -> dict:
         "by_category": [{"category": r["category"], "n": r["n"], "avg": _r(r["avg"])}
                         for r in by_cat],
     }
+
+
+def _ensure_interview_session_tables(conn: sqlite3.Connection) -> None:
+    """EXAM-P2-001 v18：追问会话 / 轮次 / 年度配置版本（个人数据表）。"""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS interview_sessions(
+            sid TEXT PRIMARY KEY,
+            scenario TEXT NOT NULL DEFAULT '',
+            scenario_version INTEGER NOT NULL DEFAULT 1,
+            target TEXT NOT NULL DEFAULT '',
+            paper TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            rounds_planned INTEGER NOT NULL DEFAULT 3,
+            status TEXT NOT NULL DEFAULT 'active',
+            started_at REAL DEFAULT 0,
+            updated_at REAL DEFAULT 0,
+            finished_at REAL DEFAULT 0,
+            meta_json TEXT NOT NULL DEFAULT '{}')"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iv_session_status"
+        " ON interview_sessions(status, updated_at)"
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS interview_rounds(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sid TEXT NOT NULL,
+            round_no INTEGER NOT NULL DEFAULT 0,
+            kind TEXT NOT NULL DEFAULT 'answer',
+            attempt INTEGER NOT NULL DEFAULT 1,
+            question TEXT NOT NULL DEFAULT '',
+            question_source TEXT NOT NULL DEFAULT 'fixed',
+            branch_id TEXT NOT NULL DEFAULT '',
+            trigger_reason TEXT NOT NULL DEFAULT '',
+            focus_json TEXT NOT NULL DEFAULT '[]',
+            disclosed_json TEXT NOT NULL DEFAULT '[]',
+            answer TEXT NOT NULL DEFAULT '',
+            submit_key TEXT NOT NULL DEFAULT '',
+            content_score REAL,
+            logic_score REAL,
+            express_score REAL,
+            total_score REAL,
+            grade_status TEXT NOT NULL DEFAULT 'pending',
+            comment TEXT NOT NULL DEFAULT '',
+            retell_of INTEGER NOT NULL DEFAULT 0,
+            change_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL DEFAULT 0,
+            updated_at REAL DEFAULT 0,
+            UNIQUE(sid, round_no, kind, attempt))"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_iv_round_sid"
+        " ON interview_rounds(sid, round_no, attempt)"
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS exam_config_versions(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            note TEXT NOT NULL DEFAULT '',
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL DEFAULT 0)"""
+    )
+
+
+# ---------------- 面试追问会话（EXAM-P2-001） ----------------
+
+def _iv_round_public(row: sqlite3.Row | dict) -> dict:
+    it = dict(row)
+    for key, default in (("focus_json", "[]"), ("disclosed_json", "[]"),
+                         ("change_json", "{}")):
+        raw = it.pop(key, default)
+        try:
+            it[key[:-5]] = json.loads(raw) if raw else json.loads(default)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            it[key[:-5]] = json.loads(default)
+    return it
+
+
+def _iv_session_public(row: sqlite3.Row) -> dict:
+    it = dict(row)
+    try:
+        it["meta"] = json.loads(it.pop("meta_json", "{}") or "{}")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        it["meta"] = {}
+    return it
+
+
+def create_interview_session(sid: str, scenario: str, scenario_version: int,
+                             target: str, paper: str, role: str, category: str,
+                             rounds_planned: int, question: str,
+                             facts: list) -> dict:
+    """新建会话并落首问；同一 sid 重复创建返回已有会话（幂等）。"""
+    conn = connect()
+    _ensure_interview_seed(conn)          # 旧表兜底
+    _ensure_interview_session_tables(conn)
+    now = time.time()
+    conn.execute(
+        "INSERT OR IGNORE INTO interview_sessions(sid,scenario,scenario_version,"
+        "target,paper,role,category,rounds_planned,status,started_at,updated_at,"
+        "meta_json) VALUES(?,?,?,?,?,?,?,?,'active',?,?,?)",
+        (sid, scenario, int(scenario_version or 1), target, paper, role, category,
+         int(rounds_planned or 3), now, now, "{}"))
+    conn.execute(
+        "INSERT OR IGNORE INTO interview_rounds(sid,round_no,kind,attempt,question,"
+        "question_source,branch_id,trigger_reason,disclosed_json,grade_status,"
+        "created_at,updated_at) VALUES(?,0,'answer',1,?,'fixed','','',?,'pending',?,?)",
+        (sid, question, json.dumps(list(facts or []), ensure_ascii=False), now, now))
+    conn.commit()
+    out = get_interview_session(sid, conn=conn)
+    conn.close()
+    return out
+
+
+def get_interview_session(sid: str, conn: sqlite3.Connection | None = None) -> dict | None:
+    own = conn is None
+    if own:
+        conn = connect()
+        _ensure_interview_seed(conn)
+        _ensure_interview_session_tables(conn)
+    row = conn.execute("SELECT * FROM interview_sessions WHERE sid=?",
+                       (sid,)).fetchone()
+    if not row:
+        if own:
+            conn.close()
+        return None
+    rounds = conn.execute(
+        "SELECT * FROM interview_rounds WHERE sid=? ORDER BY round_no, attempt, id",
+        (sid,)).fetchall()
+    out = _iv_session_public(row)
+    out["rounds"] = [_iv_round_public(r) for r in rounds]
+    if own:
+        conn.close()
+    return out
+
+
+def list_interview_sessions(limit: int = 20) -> dict:
+    conn = connect()
+    _ensure_interview_seed(conn)
+    _ensure_interview_session_tables(conn)
+    rows = conn.execute(
+        "SELECT * FROM interview_sessions ORDER BY updated_at DESC LIMIT ?",
+        (max(1, min(100, limit)),)).fetchall()
+    items = []
+    for r in rows:
+        it = _iv_session_public(r)
+        agg = conn.execute(
+            "SELECT COUNT(*) n, AVG(total_score) avg FROM interview_rounds"
+            " WHERE sid=? AND kind='answer' AND grade_status='graded'",
+            (r["sid"],)).fetchone()
+        done = conn.execute(
+            "SELECT COUNT(*) n FROM interview_rounds WHERE sid=? AND kind='answer'"
+            " AND answer<>''", (r["sid"],)).fetchone()
+        it["rounds_done"] = done["n"] if done else 0
+        it["avg_score"] = round(agg["avg"], 1) if agg and agg["avg"] is not None else None
+        items.append(it)
+    conn.close()
+    return {"items": items}
+
+
+def save_interview_round(sid: str, round_no: int, question: str,
+                         question_source: str = "fixed", branch_id: str = "",
+                         trigger_reason: str = "", focus: list | None = None,
+                         disclosed: list | None = None, answer: str = "",
+                         submit_key: str = "", kind: str = "answer",
+                         attempt: int = 1, retell_of: int = 0,
+                         change: dict | None = None) -> dict:
+    """写入一轮作答；同 (sid, round_no, kind, attempt) 或同 submit_key 只保留一次。"""
+    conn = connect()
+    _ensure_interview_seed(conn)
+    _ensure_interview_session_tables(conn)
+    now = time.time()
+    if submit_key:
+        old = conn.execute(
+            "SELECT * FROM interview_rounds WHERE sid=? AND submit_key=?",
+            (sid, submit_key)).fetchone()
+        if old:
+            conn.close()
+            return {"ok": True, "created": False, "round": _iv_round_public(old)}
+    existing = conn.execute(
+        "SELECT * FROM interview_rounds WHERE sid=? AND round_no=? AND kind=?"
+        " AND attempt=?", (sid, int(round_no), kind, int(attempt))).fetchone()
+    if existing:
+        # 追问问题可能已预写入（answer 为空）；此时只补回答，不重复建行
+        if answer and not existing["answer"]:
+            conn.execute(
+                "UPDATE interview_rounds SET answer=?, submit_key=?, updated_at=?"
+                " WHERE id=?", (answer[:8000], submit_key, now, existing["id"]))
+            conn.execute("UPDATE interview_sessions SET updated_at=? WHERE sid=?",
+                         (now, sid))
+            conn.commit()
+            existing = conn.execute("SELECT * FROM interview_rounds WHERE id=?",
+                                    (existing["id"],)).fetchone()
+            conn.close()
+            return {"ok": True, "created": True, "round": _iv_round_public(existing)}
+        conn.close()
+        return {"ok": True, "created": False, "round": _iv_round_public(existing)}
+    conn.execute(
+        "INSERT OR IGNORE INTO interview_rounds(sid,round_no,kind,attempt,question,"
+        "question_source,branch_id,trigger_reason,focus_json,disclosed_json,answer,"
+        "submit_key,grade_status,retell_of,change_json,created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+        (sid, int(round_no), kind, int(attempt), question[:1500],
+         question_source, branch_id, trigger_reason,
+         json.dumps(list(focus or []), ensure_ascii=False),
+         json.dumps(list(disclosed or []), ensure_ascii=False),
+         answer[:8000], submit_key, int(retell_of or 0),
+         json.dumps(change or {}, ensure_ascii=False), now, now))
+    conn.execute("UPDATE interview_sessions SET updated_at=? WHERE sid=?",
+                 (now, sid))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM interview_rounds WHERE sid=? AND round_no=? AND kind=?"
+        " AND attempt=?", (sid, int(round_no), kind, int(attempt))).fetchone()
+    conn.close()
+    return {"ok": True, "created": True, "round": _iv_round_public(row)}
+
+
+def score_interview_round(sid: str, round_no: int, content: float, logic: float,
+                          express: float, comment: str = "",
+                          status: str = "graded", kind: str = "answer",
+                          attempt: int = 1) -> dict | None:
+    """记录一轮三维评分与加权分（重说按各自记录单独评分）。"""
+    from .interview_session import round_total
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    now = time.time()
+    total = round_total(content, logic, express)
+    conn.execute(
+        "UPDATE interview_rounds SET content_score=?, logic_score=?, express_score=?,"
+        " total_score=?, grade_status=?, comment=?, updated_at=?"
+        " WHERE sid=? AND round_no=? AND kind=? AND attempt=?",
+        (content, logic, express, total, status, comment[:4000], now,
+         sid, int(round_no), kind, int(attempt)))
+    conn.execute("UPDATE interview_sessions SET updated_at=? WHERE sid=?", (now, sid))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM interview_rounds WHERE sid=? AND round_no=? AND kind=?"
+        " AND attempt=?", (sid, int(round_no), kind, int(attempt))).fetchone()
+    conn.close()
+    return _iv_round_public(row) if row else None
+
+
+def finish_interview_session(sid: str) -> dict | None:
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    now = time.time()
+    conn.execute(
+        "UPDATE interview_sessions SET status='finished', finished_at=?, updated_at=?"
+        " WHERE sid=?", (now, now, sid))
+    conn.commit()
+    out = get_interview_session(sid, conn=conn)
+    conn.close()
+    return out
+
+
+def exam_config_version_save(payload: dict, note: str = "") -> dict:
+    """保存一份年度/目标配置快照（恢复旧配置用）。"""
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    cur = conn.execute(
+        "INSERT INTO exam_config_versions(note,payload_json,created_at) VALUES(?,?,?)",
+        (str(note or "")[:200], json.dumps(payload or {}, ensure_ascii=False),
+         time.time()))
+    conn.commit()
+    vid = cur.lastrowid
+    row = conn.execute("SELECT * FROM exam_config_versions WHERE id=?",
+                       (vid,)).fetchone()
+    conn.close()
+    it = dict(row)
+    it["payload"] = json.loads(it.pop("payload_json") or "{}")
+    return it
+
+
+def list_exam_config_versions(limit: int = 20) -> list[dict]:
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    rows = conn.execute(
+        "SELECT * FROM exam_config_versions ORDER BY id DESC LIMIT ?",
+        (max(1, min(100, limit)),)).fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        it = dict(r)
+        it["payload"] = json.loads(it.pop("payload_json") or "{}")
+        out.append(it)
+    return out
+
+
+def get_exam_config_version(vid: int) -> dict | None:
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    row = conn.execute("SELECT * FROM exam_config_versions WHERE id=?",
+                       (vid,)).fetchone()
+    conn.close()
+    if not row:
+        return None
+    it = dict(row)
+    it["payload"] = json.loads(it.pop("payload_json") or "{}")
+    return it
 
 
 # ---------------- 真题套卷 ----------------

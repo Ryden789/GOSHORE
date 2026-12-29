@@ -2822,7 +2822,7 @@ def check_browser():
                      "周二到村务栏查看清运时间地点，漏收请找嘎查联络员登记，车队核实后答复。")
             # 1) 接口：目录/排序/草稿/批改/幂等/修订/待核/自评/历史/失分追溯
             code, tl = http_get("/api/topics")
-            if code != 200 or len(tl.get("topics") or []) != 3:
+            if code != 200 or len(tl.get("topics") or []) != 8:
                 problems.append(f"专题目录异常：HTTP {code} topics={len(tl.get('topics') or [])}")
             waste = next((t for t in (tl.get("topics") or []) if t.get("id") == "rural_waste"), {})
             wtasks = [k.get("id") for k in (waste.get("tasks") or [])]
@@ -3033,7 +3033,7 @@ def check_browser():
                 "papers": {"shiye_c": "c"}, "years": {"shiye_c": "2026"}}})
             record(not problems, TOPIC_NAME,
                    "；".join(problems[:6]) if problems else
-                   "三专题目录与主攻/第二目标排序、双角色草稿与光标恢复、E 题 7→8.5 局部补写、"
+                   "专题目录（首批三专题 + 五个扩展）与主攻/第二目标排序、双角色草稿与光标恢复、E 题 7→8.5 局部补写、"
                    "材料外引文待核、离线自评来源、幂等提交、失分能力/原题/补写版本/复测追溯、"
                    "桌面与手机入口及工作区闭环均通过")
         except Exception as e:
@@ -3178,6 +3178,139 @@ def check_browser():
                    "桌面双目标计划与周报切换、手机待处理优先与明细展开均通过")
         except Exception as e:
             record(False, DUAL_NAME, f"异常[{stage}]：{e}")
+
+        # ============================================================
+        # EXAM-P2-001：面试追问 / 扩展专题 / 年度维护
+        # ============================================================
+        P2_NAME = "EXAM-P2-001 面试追问与年度专题维护"
+        problems = []
+        stage = "init"
+        try:
+            code, sc = http_get("/api/interview/scenarios")
+            if code != 200 or len(sc.get("items") or []) != 4:
+                problems.append(f"面试情境数量异常：{len(sc.get('items') or [])}")
+
+            # 1) 三轮追问 + 重复提交幂等
+            code, st = http_post("/api/interview/session", {"scenario": "gk_general"})
+            sid = (st.get("session") or {}).get("sid")
+            if code != 200 or not sid or not (st.get("current") or {}).get("question"):
+                problems.append(f"会话创建异常：HTTP {code}")
+            answers = [
+                "今晚先向两个区要报修量和停水时长的原始数据，核对统计口径，再选条件相近的试点对照。",
+                "我会说明报修量受渠道畅通程度影响，先按设备条件分组，再看修复时长和回访情况。",
+                "我先写清楚可推广的条件和还需要核实的事项，不用单一排名给基层下结论。",
+            ]
+            for i, ans in enumerate(answers):
+                code, st = http_post(f"/api/interview/session/{sid}/answer",
+                                     {"round_no": i, "answer": ans,
+                                      "submit_key": f"e2e-p2-{i}"})
+                if code != 200:
+                    problems.append(f"第 {i + 1} 轮提交失败：HTTP {code}")
+            code, dup = http_post(f"/api/interview/session/{sid}/answer",
+                                  {"round_no": 0, "answer": answers[0],
+                                   "submit_key": "e2e-p2-0"})
+            if not dup.get("replayed"):
+                problems.append("重复提交未按同一轮幂等返回")
+            code, cur = http_get(f"/api/interview/session/{sid}")
+            if (cur.get("session") or {}).get("status") != "finished":
+                problems.append("三轮完成后会话未结束")
+            if len([r for r in cur.get("rounds") or []
+                    if r["kind"] == "answer" and (r.get("answer") or "").strip()]) != 3:
+                problems.append("轮次记录不是 3 轮")
+
+            # 2) 评分聚合与重说对照
+            for i, (c, lg, e) in enumerate([(70, 80, 90), (80, 80, 80), (90, 80, 70)]):
+                http_post(f"/api/interview/session/{sid}/score",
+                          {"round_no": i, "content": c, "logic": lg,
+                           "express": e, "comment": f"e2e 第{i}轮"})
+            code, got = http_get(f"/api/interview/session/{sid}")
+            avg = ((got.get("report") or {}).get("scores") or {}).get("avg_total")
+            if avg != 80.0:
+                problems.append(f"三轮评分均值异常：{avg}")
+            code, rt = http_post(f"/api/interview/session/{sid}/retell",
+                                 {"round_no": 0,
+                                  "answer": "我先登记地址，马上联系车队，半小时内把联系结果回复您。",
+                                  "submit_key": "e2e-p2-retell"})
+            ch = rt.get("change") or {}
+            if not (ch.get("changed") and ch.get("before") and ch.get("after")):
+                problems.append("重说未给出前后对照句")
+            if rt.get("report", {}).get("scores", {}).get("avg_total") != 80.0:
+                problems.append("重说后首次成绩被覆盖")
+
+            # 3) 专题复算 / 示例库自查 / 年度与配置
+            code, chk = http_get("/api/topics/sample-check")
+            if code != 200 or len(chk.get("pilot") or []) != 3:
+                problems.append(f"示例库自查异常：HTTP {code}")
+            code, tp = http_get("/api/topics/port_service")
+            calc = ((tp.get("topic") or {}).get("calc") or [{}])[0]
+            if calc.get("display") != "21 分钟":
+                problems.append(f"口岸专题复算异常：{calc.get('display')}")
+            code, yr = http_get("/api/exam-year-options?target=guokao&paper=city")
+            opt = {o["year"]: o for o in (yr.get("items") or [])}
+            if (not opt.get("2027") or opt["2027"].get("sample_year") != "2026"
+                    or "题量" not in (opt["2027"].get("unverified_fields") or [])):
+                problems.append("缺配比年度未标出待核字段与样本年")
+            code, pv = http_get("/api/exam-year-preview?target=guokao&paper=city&year=2027")
+            if code != 200 or pv.get("verified") is not False:
+                problems.append("年度预览未标注待核")
+            code, ver = http_post("/api/exam-config/versions", {"note": "e2e-p2"})
+            vid = (ver.get("version") or {}).get("id")
+            code, back = http_post("/api/exam-config/versions", {"restore": vid})
+            if not back.get("ok"):
+                problems.append(f"配置版本恢复失败：HTTP {code}")
+
+            # 4) 桌面：面试页开练 + 逐轮提交 + 结束看参考
+            stage = "desktop-interview"
+            pv2 = browser.new_page(viewport={"width": 1440, "height": 900})
+            watch(pv2)
+            pv2.add_init_script(INIT_JS)
+            pv2.goto(BASE + "/index.html#/interview", wait_until="domcontentloaded",
+                     timeout=30000)
+            pv2.wait_for_selector("#ivScen", timeout=15000)
+            pv2.select_option("#ivScen", "gk_general")
+            pv2.locator("#ivSessStart").click()
+            pv2.wait_for_selector("#ivSessA", timeout=15000)
+            for i, ans in enumerate(answers):
+                pv2.fill("#ivSessA", ans)
+                pv2.locator("#ivSessGo").click()
+                if i < 2:
+                    pv2.wait_for_function(
+                        "n => (document.getElementById('ivSessBody') || {}).innerText"
+                        ".includes('第 ' + n + ' 轮')", arg=i + 2, timeout=15000)
+            pv2.wait_for_function(
+                "() => (document.getElementById('ivSessBody') || {}).innerText.includes('自评清单')",
+                timeout=15000)
+            pv2.wait_for_function(
+                "() => (document.getElementById('ivSessBody') || {}).innerText.includes('参考要点')",
+                timeout=10000)
+            if errs:
+                problems.append("页面 JS 错误：" + "；".join(errs[:3]))
+            pv2.close()
+
+            # 5) 手机：同一情境开练并进入第二轮
+            stage = "mobile-interview"
+            pv3 = browser.new_page(viewport={"width": 390, "height": 844})
+            watch(pv3)
+            pv3.add_init_script(INIT_JS)
+            pv3.goto(BASE + "/m/#/interview", wait_until="domcontentloaded", timeout=30000)
+            pv3.wait_for_selector("#ivScen", timeout=15000)
+            pv3.select_option("#ivScen", "nm_county")
+            pv3.locator("#ivSessStart").click()
+            pv3.wait_for_selector("#ivSessA", timeout=15000)
+            pv3.fill("#ivSessA", "我先登记地址和漏收时间，老人没有智能手机，我请联络员上门说明。")
+            pv3.locator("#ivSessGo").click()
+            pv3.wait_for_function(
+                "() => (document.getElementById('ivSessBody') || {}).innerText.includes('第 2 轮')",
+                timeout=15000)
+            pv3.close()
+
+            record(not problems, P2_NAME,
+                   "；".join(problems[:6]) if problems else
+                   "四情境三轮追问、重复提交幂等、三轮均值 80 与重说对照、"
+                   "专题 21 分钟复算、示例库三专题自查、缺配比年度待核字段与样本年、"
+                   "配置版本恢复、桌面开练到参考要点、手机进入第二轮均通过")
+        except Exception as e:
+            record(False, P2_NAME, f"异常[{stage}]：{e}")
 
         browser.close()
 

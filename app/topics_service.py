@@ -124,6 +124,42 @@ def topic_detail(topic_id: str, settings: dict | None = None) -> dict | None:
             "topic": pub}
 
 
+def sample_check() -> dict:
+    """示例库/空库自查（EXAM-P2-001 C11）：离线清单与配图可用性可复核。"""
+    asset = local_topics.load_asset()
+    topics = asset.get("topics") or []
+    pilot, images = [], 0
+    for t in topics:
+        for p in (t.get("material") or {}).get("paragraphs") or []:
+            images += len(p.get("images") or [])
+        tasks = t.get("tasks") or []
+        pilot.append({
+            "id": t.get("id"), "title": t.get("title", ""),
+            "tasks": len(tasks),
+            "items": sum(len(x.get("items") or []) for x in tasks),
+            "calc": len(t.get("calc") or []),
+            "has_interview": bool(t.get("interview")),
+        })
+    first = pilot[:3]
+    return {
+        "ok": True,
+        "version": asset.get("version", ""),
+        "source_type": asset.get("source_type", ""),
+        "topics": len(topics),
+        "pilot": first,
+        "offline_items": sum(x["items"] for x in first),
+        "offline_calc": sum(x["calc"] for x in first),
+        "images": {
+            "required": images,
+            "available": 0,
+            "note": "专题材料均为文字，不含配图；导入带图材料后才需核对配图可用性",
+        },
+        "empty_hint": ("题库为空时仍可做专题离线清单、自评与计算复算；"
+                       "真题整卷需先导入题源或使用示例库"),
+        "checked_at": asset.get("review_date", ""),
+    }
+
+
 def save_draft(payload: dict) -> dict:
     task_id = str((payload or {}).get("task_id") or "").strip()
     topic, task = local_topics.get_task(task_id)

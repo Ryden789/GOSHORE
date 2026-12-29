@@ -9658,11 +9658,15 @@ function ivResultHtml(d) {
 }
 
 async function renderInterview() {
-  const [qdata, stats] = await Promise.all([
+  const [qdata, stats, scens, sessHist] = await Promise.all([
     api("/api/interview/questions"),
     api("/api/interview/stats"),
+    api("/api/interview/scenarios").catch(() => ({ items: [] })),
+    api("/api/interview/sessions").catch(() => ({ items: [] })),
   ]);
   let logs = (await api("/api/interview/logs")).items;
+  let sessState = null;                       // 当前追问会话状态（EXAM-P2-001）
+  let sessList = sessHist.items || [];
   let curCat = qdata.categories[0];
   const noQ = !(qdata.categories || []).length;   // 建议7：题目表为空 → 渲染空状态
   let curQ = null, busy = false;
@@ -9722,6 +9726,17 @@ async function renderInterview() {
         <select id="ivSel" style="width:100%;padding:8px 10px;font-size:calc(13.5px * var(--fs))"></select>
         <div style="margin-top:10px"><button class="btn btn-primary" id="ivStart">开始这道题</button></div>`}
       </div>
+    </div>
+    <div class="panel rise rise-2" id="ivSess" style="margin-top:16px">
+      <h3 style="margin:0 0 8px">现场回应 · 多轮追问
+        <span style="font-size:calc(12px * var(--fs));color:var(--ink-3);font-family:var(--sans)">首答 + 两轮追问 · 逐轮记录 · 结束后看参考</span></h3>
+      <div id="ivSessList" style="margin-bottom:8px;font-size:calc(12px * var(--fs));color:var(--ink-3)"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <select id="ivScen" style="min-width:240px;padding:8px 10px;font-size:calc(13.5px * var(--fs))"></select>
+        <button class="btn btn-primary" id="ivSessStart">开始练习</button>
+        <button class="btn btn-sm" id="ivSessResume" hidden>继续上次</button>
+      </div>
+      <div id="ivSessBody"></div>
     </div>
     <div class="panel rise rise-2" id="ivQ" style="display:none"></div>
     <div id="ivOut"></div>
@@ -9981,6 +9996,229 @@ async function renderInterview() {
     }
     busy = false; btn.disabled = false;
   }
+
+  // ---------------- 现场回应：多轮追问会话（EXAM-P2-001） ----------------
+  const SCEN = scens.items || [];
+  const sessPost = async (url, body) => {
+    const r = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!r.ok) throw new Error((await r.text()).slice(0, 200));
+    return r.json();
+  };
+  const sessTitle = id => (SCEN.find(x => x.id === id) || {}).title || id;
+
+  const drawSessList = () => {
+    const box = $("#ivSessList");
+    if (!box) return;
+    const active = sessList.filter(x => x.status === "active");
+    box.innerHTML = sessList.length
+      ? "最近练习：" + sessList.slice(0, 4).map(x =>
+        `<span class="tag sess-open" data-sid="${esc(x.sid)}" style="cursor:pointer;margin:0 4px">${
+          esc(sessTitle(x.scenario))} · ${x.rounds_done}/${x.rounds_planned}${
+          x.avg_score != null ? " · " + x.avg_score + " 分" : ""}</span>`).join("")
+      : "还没有追问练习记录；同一情境可以反复开练。";
+    $$("#ivSessList .sess-open").forEach(el => el.onclick = () => loadSess(el.dataset.sid));
+    const resume = $("#ivSessResume");
+    if (resume) {
+      resume.hidden = !active.length;
+      resume.dataset.sid = active.length ? active[0].sid : "";
+      if (active.length) resume.textContent = `继续上次（${active[0].rounds_done}/${active[0].rounds_planned} 轮）`;
+    }
+  };
+
+  const drawSess = () => {
+    const box = $("#ivSessBody");
+    if (!box) return;
+    if (!sessState) {
+      box.innerHTML = `<div style="color:var(--ink-3);font-size:calc(12.5px * var(--fs));margin-top:8px">
+        选一个角色与情境开练：系统逐轮给出新情况，每轮只问一个问题，结束后才显示参考要点。</div>`;
+      return;
+    }
+    const s = sessState, sc = s.scenario || {};
+    const ans = (s.rounds || []).filter(r => r.kind === "answer");
+    const retells = (s.rounds || []).filter(r => r.kind === "retell");
+    const lastAnswered = ans.filter(r => (r.answer || "").trim()).slice(-1)[0] || null;
+    const rows = ans.map(r => `
+      <div style="padding:8px 0;border-top:1px dashed var(--line)">
+        <div><span class="tag">第 ${r.round_no + 1} 轮</span>
+          ${r.total_score != null ? `<b style="margin-left:6px">${r.total_score} 分</b>
+            <span style="color:var(--ink-3);font-size:calc(12px * var(--fs))">内容 ${r.content_score} · 逻辑 ${r.logic_score} · 表达 ${r.express_score}</span>` : ""}
+          <span style="float:right;color:var(--ink-3);font-size:calc(12px * var(--fs))">${
+            r.question_source === "branch" ? "分支追问" : r.question_source === "general" ? "通用追问" : "首问"}</span></div>
+        <div style="margin-top:4px">${esc(r.question)}</div>
+        ${r.trigger_reason ? `<div style="color:var(--ink-3);font-size:calc(12px * var(--fs))">追问依据：${esc(r.trigger_reason)}</div>` : ""}
+        <div style="margin-top:4px;color:var(--ink-2)">${esc(r.answer || "（未作答）")}</div>
+        ${r.comment ? `<div style="margin-top:4px;font-size:calc(12px * var(--fs));color:var(--ink-3)">${esc(String(r.comment).slice(0, 240))}</div>` : ""}
+      </div>`).join("");
+    const retellHtml = retells.map(r => `
+      <div style="margin-top:6px;padding:8px 10px;background:rgba(178,58,48,.04);border-left:3px solid var(--cinnabar);font-size:calc(12.5px * var(--fs))">
+        重说 · 第 ${r.retell_of + 1} 轮<br>原句：${esc((r.change || {}).before || "")}<br>改后：${esc((r.change || {}).after || "")}
+      </div>`).join("");
+    const cur = s.current;
+    const curHtml = cur ? `
+      <div style="margin-top:10px;padding:10px 12px;background:var(--paper-2);border-radius:8px">
+        <div style="font-size:calc(12px * var(--fs));color:var(--ink-3)">第 ${cur.round_no + 1} 轮${
+          cur.source === "branch" ? " · 分支追问" : cur.source === "general" ? " · 通用追问" : ""}</div>
+        <div id="ivSessQ" style="margin-top:4px;font-size:calc(14.5px * var(--fs));line-height:1.8">${esc(cur.question)}</div>
+        ${(cur.disclosed || []).length ? `<div style="margin-top:4px;font-size:calc(12px * var(--fs));color:var(--ink-3)">已知事实：${cur.disclosed.map(esc).join("；")}</div>` : ""}
+        <textarea id="ivSessA" rows="5" placeholder="先说做什么，再说需要谁配合、怎么把结果反馈给群众" style="width:100%;margin-top:8px"></textarea>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+          <button class="btn btn-primary" id="ivSessGo">提交本轮</button>
+          <button class="btn btn-sm" id="ivSessGrade"${lastAnswered ? "" : " hidden"}>AI 点评上一轮</button>
+          <button class="btn btn-sm" id="ivSessFinish">提前结束并看参考</button>
+        </div>
+      </div>
+      <div id="ivSessOut" style="margin-top:8px"></div>` : "";
+    const retellBox = lastAnswered ? `
+      <div style="margin-top:10px">
+        <div style="font-size:calc(12.5px * var(--fs));color:var(--ink-3)">重说一句（不覆盖原答，只列修订对照）</div>
+        <textarea id="ivSessRetell" rows="3" placeholder="把含糊的承诺改成可跟进的动作" style="width:100%;margin-top:4px"></textarea>
+        <button class="btn btn-sm" id="ivSessRetellGo" style="margin-top:6px">保存重说</button>
+      </div>` : "";
+    const rep = s.report;
+    const repHtml = rep ? `
+      <div style="margin-top:12px;border-left:3px solid var(--indigo);padding-left:10px">
+        <div><b>参考要点</b> · ${rep.rounds_done}/${rep.rounds_planned} 轮${
+          rep.scores && rep.scores.avg_total != null ? ` · 均分 ${rep.scores.avg_total}` : " · 暂无有效评分"}</div>
+        <div style="margin-top:4px;line-height:1.8">${esc(rep.reference)}</div>
+        <div style="margin-top:6px"><b>自评清单</b></div>
+        <ul style="margin:4px 0 0 18px">${rep.self_check.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+        <div style="margin-top:4px;font-size:calc(11.5px * var(--fs));color:var(--ink-3)">${esc(rep.note)}</div>
+      </div>` : "";
+    box.innerHTML = `
+      <div style="margin-top:10px;font-size:calc(12.5px * var(--fs));color:var(--ink-3)">
+        ${esc(sc.role || "")} · ${esc(sc.title || "")} · 已完成 ${s.answered}/${s.session.rounds_planned} 轮${
+          s.session.status === "finished" ? " · 已结束" : ""}</div>
+      ${rows}${retellHtml}${curHtml}${retellBox}${repHtml}`;
+    const go = $("#ivSessGo");
+    if (go) go.onclick = submitRound;
+    const gd = $("#ivSessGrade");
+    if (gd) gd.onclick = () => gradeRound(lastAnswered ? lastAnswered.round_no : 0);
+    const fin = $("#ivSessFinish");
+    if (fin) fin.onclick = finishSess;
+    const rg = $("#ivSessRetellGo");
+    if (rg) rg.onclick = () => retellRound(lastAnswered ? lastAnswered.round_no : 0);
+  };
+
+  const loadSess = async (sid) => {
+    try {
+      sessState = await api("/api/interview/session/" + encodeURIComponent(sid));
+      drawSess();
+      sessList = (await api("/api/interview/sessions")).items || sessList;
+      drawSessList();
+    } catch (e) { toast("会话加载失败：" + e.message); }
+  };
+
+  async function submitRound() {
+    if (!sessState || !sessState.current) return;
+    const ta = $("#ivSessA");
+    const text = ta ? ta.value.trim() : "";
+    if (!text) { toast("请先写下本轮回应"); return; }
+    const btn = $("#ivSessGo");
+    if (btn) btn.disabled = true;
+    try {
+      sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/answer`, {
+        round_no: sessState.current.round_no, answer: text,
+        submit_key: `u${Date.now()}`,
+      });
+      drawSess();
+      sessList = (await api("/api/interview/sessions")).items || sessList;
+      drawSessList();
+    } catch (e) { toast("提交失败：" + e.message); }
+    if (btn) btn.disabled = false;
+  }
+
+  async function gradeRound(roundNo) {
+    if (!sessState) return;
+    const r = (sessState.rounds || []).find(x => x.kind === "answer" && x.round_no === roundNo);
+    if (!r || !(r.answer || "").trim()) return;
+    const out = $("#ivSessOut");
+    if (out) out.innerHTML = `<div style="color:var(--ink-3);font-size:calc(12.5px * var(--fs))">模拟考官正在点评本轮…</div>`;
+    let full = "", lastData = null;
+    try {
+      const resp = await fetch("/api/interview/grade", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category: sessState.session.category, question: r.question, answer: r.answer }),
+      });
+      if (!resp.ok) throw new Error(await resp.text());
+      const reader = resp.body.getReader(), dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const frames = buf.split("\n\n");
+        buf = frames.pop();
+        for (const f of frames) {
+          const line = f.split("\n").find(l => l.startsWith("data:"));
+          if (!line) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === "result") { lastData = ev.data; if (out) out.innerHTML = ivResultHtml(ev.data); }
+          else if (ev.type === "fallback") { full = ev.text; if (out) out.innerHTML = md(full); }
+          else if (ev.type === "error") { full += `\n\n**⚠ ${ev.text}**`; if (out) out.innerHTML = md(full); }
+        }
+      }
+      if (lastData) {
+        sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/score`, {
+          round_no: roundNo, content: lastData.content, logic: lastData.logic,
+          express: lastData.express, comment: lastData.summary || "",
+        });
+        drawSess();
+      } else if (out) {
+        out.innerHTML = md(full || "点评未返回内容，可按自评清单自评");
+      }
+    } catch (e) {
+      if (out) out.innerHTML = md(full + `\n\n**⚠ 点评失败：${esc(e.message)}**`);
+    }
+  }
+
+  async function retellRound(roundNo) {
+    const ta = $("#ivSessRetell");
+    const text = ta ? ta.value.trim() : "";
+    if (!text) { toast("请先写下重说内容"); return; }
+    try {
+      sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/retell`, {
+        round_no: roundNo, answer: text, submit_key: `r${Date.now()}`,
+      });
+      drawSess();
+    } catch (e) { toast("重说保存失败：" + e.message); }
+  }
+
+  async function finishSess() {
+    if (!sessState) return;
+    try {
+      sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/finish`, {});
+      drawSess();
+      sessList = (await api("/api/interview/sessions")).items || sessList;
+      drawSessList();
+    } catch (e) { toast("结束失败：" + e.message); }
+  }
+
+  const initSess = () => {
+    if (!$("#ivScen")) return;
+    $("#ivScen").innerHTML = SCEN.length
+      ? SCEN.map(s => `<option value="${s.id}">${esc(s.role)} · ${esc(s.title)}</option>`).join("")
+      : `<option value="">暂无情境</option>`;
+    $("#ivSessStart").onclick = async () => {
+      const id = $("#ivScen").value;
+      if (!id) return;
+      try {
+        sessState = await sessPost("/api/interview/session", { scenario: id });
+        drawSess();
+        sessList = (await api("/api/interview/sessions")).items || sessList;
+        drawSessList();
+      } catch (e) { toast("开始失败：" + e.message); }
+    };
+    $("#ivSessResume").onclick = () => {
+      const sid = $("#ivSessResume").dataset.sid;
+      if (sid) loadSess(sid);
+    };
+    drawSessList();
+    drawSess();
+  };
+  initSess();
 
   drawStats(); drawLogs();
   // 无题目时上面渲染的是空状态，选题相关元素不存在，绑定要跳过（建议7）

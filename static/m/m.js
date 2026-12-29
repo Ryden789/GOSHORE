@@ -868,11 +868,14 @@ function mIvResultHtml(d) {
 }
 
 async function renderInterview() {
-  const [qdata, stats] = await Promise.all([
+  const [qdata, stats, scens, sessHist] = await Promise.all([
     api("/api/interview/questions"),
     api("/api/interview/stats"),
+    api("/api/interview/scenarios").catch(() => ({ items: [] })),
+    api("/api/interview/sessions").catch(() => ({ items: [] })),
   ]);
   let logs = (await api("/api/interview/logs")).items;
+  let sessState = null, sessList = sessHist.items || [];
   let curCat = qdata.categories[0];
   const noQ = !(qdata.categories || []).length;   // 建议7：题目表为空 → 渲染空状态
   let curQ = null, busy = false;
@@ -927,6 +930,16 @@ async function renderInterview() {
       : `<div class="chips" id="ivCats" style="margin-bottom:10px"></div>
       <select id="ivSel" class="g-field"></select>
       <button class="btn btn-primary btn-block" id="ivStart" style="margin-top:10px">开始这道题</button>`}
+    </div>
+    <div class="card" id="ivSess">
+      <h3 class="sec">现场回应 · 多轮追问</h3>
+      <select id="ivScen" class="g-field"></select>
+      <div class="muted" id="ivSessList" style="margin:6px 0;font-size:calc(12px * var(--fs))"></div>
+      <div style="display:flex;gap:6px">
+        <button class="btn btn-primary" id="ivSessStart" style="flex:1">开始练习</button>
+        <button class="btn" id="ivSessResume" hidden>继续上次</button>
+      </div>
+      <div id="ivSessBody"></div>
     </div>
     <div id="ivQBox"></div>
     <div id="ivOut"></div>
@@ -1165,6 +1178,180 @@ async function renderInterview() {
     }
     busy = false; btn.disabled = false;
   }
+
+  // ---------- 现场回应：多轮追问（EXAM-P2-001） ----------
+  const SCEN = scens.items || [];
+  const sessPost = async (url, body) => {
+    const r = await fetch(url, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!r.ok) throw new Error((await r.text()).slice(0, 160));
+    return r.json();
+  };
+  const sessTitle = id => (SCEN.find(x => x.id === id) || {}).title || id;
+  const drawSessList = () => {
+    const box = $("#ivSessList");
+    if (!box) return;
+    const active = sessList.filter(x => x.status === "active");
+    box.innerHTML = sessList.length
+      ? sessList.slice(0, 3).map(x =>
+        `<span class="tag sess-open" data-sid="${esc(x.sid)}" style="margin-right:4px">${
+          esc(sessTitle(x.scenario))} ${x.rounds_done}/${x.rounds_planned}</span>`).join("")
+      : "还没有追问练习记录";
+    $$("#ivSessList .sess-open").forEach(el => el.onclick = () => loadSess(el.dataset.sid));
+    const rs = $("#ivSessResume");
+    if (rs) {
+      rs.hidden = !active.length;
+      rs.dataset.sid = active.length ? active[0].sid : "";
+    }
+  };
+  const drawSess = () => {
+    const box = $("#ivSessBody");
+    if (!box) return;
+    if (!sessState) {
+      box.innerHTML = `<p class="muted" style="font-size:calc(12.5px * var(--fs))">选角色与情境开练：每轮只问一个问题，结束后才给参考要点。</p>`;
+      return;
+    }
+    const s = sessState, sc = s.scenario || {};
+    const ans = (s.rounds || []).filter(r => r.kind === "answer");
+    const last = ans.filter(r => (r.answer || "").trim()).slice(-1)[0] || null;
+    const rows = ans.map(r => `
+      <div style="border-top:1px dashed var(--line);padding:6px 0;font-size:calc(12.5px * var(--fs))">
+        <b>第 ${r.round_no + 1} 轮</b>${r.total_score != null ? ` · ${r.total_score} 分` : ""}
+        <span class="muted">${r.question_source === "branch" ? "分支追问" : r.question_source === "general" ? "通用追问" : "首问"}</span>
+        <div style="margin-top:2px">${esc(r.question)}</div>
+        ${r.trigger_reason ? `<div class="muted">依据：${esc(r.trigger_reason)}</div>` : ""}
+        <div style="color:var(--ink-2)">${esc(r.answer || "（未作答）")}</div>
+      </div>`).join("");
+    const cur = s.current;
+    const curHtml = cur ? `
+      <div style="margin-top:8px;padding:8px 10px;background:var(--paper);border-radius:8px">
+        <div class="muted" style="font-size:calc(12px * var(--fs))">第 ${cur.round_no + 1} 轮</div>
+        <div id="ivSessQ" style="line-height:1.75;margin-top:2px">${esc(cur.question)}</div>
+        <textarea id="ivSessA" rows="5" placeholder="先说做什么，再说需要谁配合、怎么反馈" style="margin-top:6px"></textarea>
+        <button class="btn btn-primary btn-block" id="ivSessGo" style="margin-top:6px">提交本轮</button>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button class="btn btn-sm" id="ivSessGrade" style="flex:1"${last ? "" : " hidden"}>AI 点评上一轮</button>
+          <button class="btn btn-sm" id="ivSessFinish" style="flex:1">提前结束</button>
+        </div>
+      </div>
+      <div id="ivSessOut" style="margin-top:6px"></div>` : "";
+    const rep = s.report;
+    const repHtml = rep ? `
+      <div style="margin-top:10px;border-left:3px solid var(--indigo);padding-left:9px;font-size:calc(12.5px * var(--fs))">
+        <b>参考要点</b> · ${rep.rounds_done}/${rep.rounds_planned} 轮${
+          rep.scores && rep.scores.avg_total != null ? ` · 均分 ${rep.scores.avg_total}` : " · 暂无有效评分"}
+        <div style="margin-top:3px;line-height:1.75">${esc(rep.reference)}</div>
+        <div style="margin-top:4px"><b>自评清单</b></div>
+        <ul style="margin:2px 0 0 16px">${rep.self_check.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+      </div>` : "";
+    box.innerHTML = `
+      <div class="muted" style="margin-top:8px;font-size:calc(12px * var(--fs))">${esc(sc.role || "")} · ${esc(sc.title || "")} · ${s.answered}/${s.session.rounds_planned} 轮${
+        s.session.status === "finished" ? " · 已结束" : ""}</div>
+      ${rows}${curHtml}${repHtml}`;
+    const go = $("#ivSessGo");
+    if (go) go.onclick = submitRound;
+    const gd = $("#ivSessGrade");
+    if (gd) gd.onclick = () => gradeRound(last ? last.round_no : 0);
+    const fin = $("#ivSessFinish");
+    if (fin) fin.onclick = finishSess;
+  };
+  const loadSess = async (sid) => {
+    try {
+      sessState = await api("/api/interview/session/" + encodeURIComponent(sid));
+      drawSess();
+      sessList = (await api("/api/interview/sessions")).items || sessList;
+      drawSessList();
+    } catch (e) { toast("会话加载失败：" + e.message); }
+  };
+  async function submitRound() {
+    if (!sessState || !sessState.current) return;
+    const ta = $("#ivSessA");
+    const text = ta ? ta.value.trim() : "";
+    if (!text) { toast("请先写下本轮回应"); return; }
+    try {
+      sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/answer`, {
+        round_no: sessState.current.round_no, answer: text, submit_key: `m${Date.now()}`,
+      });
+      drawSess();
+      sessList = (await api("/api/interview/sessions")).items || sessList;
+      drawSessList();
+    } catch (e) { toast("提交失败：" + e.message); }
+  }
+  async function gradeRound(roundNo) {
+    if (!sessState) return;
+    const r = (sessState.rounds || []).find(x => x.kind === "answer" && x.round_no === roundNo);
+    if (!r || !(r.answer || "").trim()) return;
+    const out = $("#ivSessOut");
+    if (out) out.innerHTML = `<div class="muted">正在点评…</div>`;
+    let full = "", lastData = null;
+    try {
+      const resp = await fetch("/api/interview/grade", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ category: sessState.session.category, question: r.question, answer: r.answer }),
+      });
+      if (!resp.ok) throw new Error(await resp.text());
+      const reader = resp.body.getReader(), dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const frames = buf.split("\n\n");
+        buf = frames.pop();
+        for (const f of frames) {
+          const line = f.split("\n").find(l => l.startsWith("data:"));
+          if (!line) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === "result") { lastData = ev.data; if (out) out.innerHTML = ivResultHtml(ev.data); }
+          else if (ev.type === "fallback") { full = ev.text; if (out) out.innerHTML = md(full); }
+        }
+      }
+      if (lastData) {
+        sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/score`, {
+          round_no: roundNo, content: lastData.content, logic: lastData.logic,
+          express: lastData.express, comment: lastData.summary || "",
+        });
+        drawSess();
+      } else if (out) {
+        out.innerHTML = md(full || "点评未返回内容，可按自评清单自评");
+      }
+    } catch (e) {
+      if (out) out.innerHTML = md(full + `\n\n⚠ 点评失败：${esc(e.message)}`);
+    }
+  }
+  async function finishSess() {
+    if (!sessState) return;
+    try {
+      sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/finish`, {});
+      drawSess();
+      sessList = (await api("/api/interview/sessions")).items || sessList;
+      drawSessList();
+    } catch (e) { toast("结束失败：" + e.message); }
+  }
+  const initSess = () => {
+    if (!$("#ivScen")) return;
+    $("#ivScen").innerHTML = SCEN.length
+      ? SCEN.map(s => `<option value="${s.id}">${esc(s.role)} · ${esc(s.title)}</option>`).join("")
+      : `<option value="">暂无情境</option>`;
+    $("#ivSessStart").onclick = async () => {
+      const id = $("#ivScen").value;
+      if (!id) return;
+      try {
+        sessState = await sessPost("/api/interview/session", { scenario: id });
+        drawSess();
+        sessList = (await api("/api/interview/sessions")).items || sessList;
+        drawSessList();
+      } catch (e) { toast("开始失败：" + e.message); }
+    };
+    $("#ivSessResume").onclick = () => {
+      const sid = $("#ivSessResume").dataset.sid;
+      if (sid) loadSess(sid);
+    };
+    drawSessList(); drawSess();
+  };
+  initSess();
 
   drawStats(); drawLogs();
   // 无题目时上面渲染的是空状态，选题相关元素不存在，绑定要跳过（建议7）

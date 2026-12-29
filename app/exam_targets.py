@@ -507,6 +507,7 @@ def classify_exam(exam: str, count: int | None = None) -> dict:
     is_ai = exam.startswith("AI模拟")
     subject = _exam_subject(exam)
     target, paper = _exam_target_paper(exam, subject)
+    region = "neimenggu" if (target == "guokao" and ("内蒙古" in exam or "内蒙" in exam)) else ""
     tinfo = TARGETS[target]
     pinfo = tinfo["papers"].get(paper)
     paper_name = pinfo["name"] if pinfo else ("行测共用" if target == "neimenggu" else "")
@@ -556,6 +557,9 @@ def classify_exam(exam: str, count: int | None = None) -> dict:
         "paper": paper,
         "paper_name": paper_name,
         "paper_short": paper_short,
+        "region": region,
+        "region_label": "内蒙古考区/职位" if region else "",
+        "region_note": REGION_NOTE if region else "",
         "expected": expected,
         "status": status,
         "rule_year": rule_year,
@@ -564,6 +568,197 @@ def classify_exam(exam: str, count: int | None = None) -> dict:
         "note": note,
         "origin": "mock" if is_ai else "paper",
     }
+
+
+# ---------------- 年度登记与卷目目录（EXAM-P2-001） ----------------
+
+# 年度状态：verified 已核对 / partial 部分待核 / pending 待核 / sample 历史样本
+YEAR_STATUS_LABELS = {
+    "verified": "已核对",
+    "partial": "部分待核",
+    "pending": "待核",
+    "sample": "历史样本",
+}
+
+# 每个年度单独登记：已确认项、待核字段、实际样本年与核对来源。
+# 公告更新时先在此制表对照，再改 PAPER_TEMPLATES。
+YEAR_REGISTRY: dict[tuple[str, str], dict] = {
+    ("guokao", "2027"): {
+        "status": "partial",
+        "confirmed": ["科目", "时限"],
+        "unverified_fields": ["题量", "模块配比"],
+        "sample_year": "2026",
+        "source": "国考 2027 年度公共科目笔试大纲（题量待发布）",
+        "checked_at": "",
+        "note": "2027 年度题量未公布，按 2026 年回忆卷配比练习",
+    },
+    ("guokao", "2026"): {
+        "status": "verified", "confirmed": ["科目", "时限", "题量", "模块配比"],
+        "unverified_fields": [], "sample_year": "2026",
+        "source": _VERIFIED_SOURCE["guokao"], "checked_at": "2026-12-28",
+        "note": "按 2026 年国考回忆卷配比核定",
+    },
+    ("neimenggu", "2027"): {
+        "status": "pending",
+        "confirmed": ["科目"],
+        "unverified_fields": ["题量", "模块配比", "层级卷别"],
+        "sample_year": "2026",
+        "source": "内蒙古 2027 年度招考简章（待发布）",
+        "checked_at": "",
+        "note": "2027 年度简章未发布，按 2026 年配比练习，层级卷别待核",
+    },
+    ("neimenggu", "2026"): {
+        "status": "verified", "confirmed": ["科目", "时限", "题量", "模块配比"],
+        "unverified_fields": [], "sample_year": "2026",
+        "source": _VERIFIED_SOURCE["neimenggu"], "checked_at": "2026-12-28",
+        "note": "行测按年度共享，申论按机关层级分卷",
+    },
+    ("neimenggu", "2025"): {
+        "status": "sample", "confirmed": ["题量", "模块配比"],
+        "unverified_fields": [], "sample_year": "2025",
+        "source": _VERIFIED_SOURCE["neimenggu"], "checked_at": "2026-12-28",
+        "note": "2025 年回忆卷配比，可作历史样本对照",
+    },
+    ("shiye_c", "2026"): {
+        "status": "verified", "confirmed": ["科目", "时限", "题量", "模块配比"],
+        "unverified_fields": [], "sample_year": "2026",
+        "source": _VERIFIED_SOURCE["shiye_c"], "checked_at": "2026-12-28",
+        "note": "事业单位 C 类职测 100 题 / 90 分钟",
+    },
+}
+
+# 卷目目录：登记来源版本、原始题位与缺图缺题，供导入核对与目录展示。
+PAPER_CATALOG: dict[str, dict] = {
+    "guokao-2026-provincial": {
+        "target": "guokao", "paper": "provincial", "year": "2026",
+        "source_version": "网友回忆版", "original_order": True,
+        "missing": [], "kind": "回忆版",
+        "note": "题号、材料与配图已核对，可作整卷模考",
+    },
+    "guokao-2026-city": {
+        "target": "guokao", "paper": "city", "year": "2026",
+        "source_version": "网友回忆版", "original_order": True,
+        "missing": [], "kind": "回忆版",
+        "note": "题号、材料与配图已核对，可作整卷模考",
+    },
+    "guokao-2026-enforcement": {
+        "target": "guokao", "paper": "enforcement", "year": "2026",
+        "source_version": "网友回忆版", "original_order": True,
+        "missing": [], "kind": "回忆版",
+        "note": "题号、材料与配图已核对，可作整卷模考",
+    },
+    "neimenggu-2026-league": {
+        "target": "neimenggu", "paper": "league", "year": "2026",
+        "source_version": "网友回忆版", "original_order": True,
+        "missing": [], "kind": "回忆版",
+        "note": "行测按年度共享，申论按机关层级",
+    },
+    "neimenggu-2026-county": {
+        "target": "neimenggu", "paper": "county", "year": "2026",
+        "source_version": "网友回忆版", "original_order": True,
+        "missing": [], "kind": "回忆版",
+        "note": "行测按年度共享，申论按机关层级",
+    },
+    "neimenggu-2024-league": {
+        "target": "neimenggu", "paper": "league", "year": "2024",
+        "source_version": "", "original_order": False,
+        "missing": ["卷名缺口：未获异名与来源核对", "申论按层级卷别待核"],
+        "kind": "待核",
+        "note": "补录前继续显示实际可练量，不按满卷估算",
+    },
+}
+
+REGION_NOTE = "国考内蒙古考区与驻内蒙古职位仍按国考规则选卷；区考行测按年度共享、申论按机关层级"
+
+
+def year_status(target: str, year: str) -> dict:
+    """查询某个目标年度的登记状态（未登记时为待核）。"""
+    t = TARGETS.get(target or "")
+    y = str(year or "").strip()
+    rec = YEAR_REGISTRY.get((target, y))
+    if rec:
+        out = {
+            "target": target, "year": y,
+            "status": rec["status"],
+            "status_label": YEAR_STATUS_LABELS.get(rec["status"], rec["status"]),
+            "verified": rec["status"] == "verified",
+            "confirmed": list(rec.get("confirmed") or []),
+            "unverified_fields": list(rec.get("unverified_fields") or []),
+            "sample_year": str(rec.get("sample_year") or ""),
+            "source": rec.get("source") or "",
+            "checked_at": rec.get("checked_at") or "",
+            "note": rec.get("note") or "",
+        }
+        return out
+    return {
+        "target": target, "year": y,
+        "status": "pending", "status_label": YEAR_STATUS_LABELS["pending"],
+        "verified": False, "confirmed": [],
+        "unverified_fields": ["规则", "题量"],
+        "sample_year": template_years(target)[0] if template_years(target) else "",
+        "source": (t or {}).get("rule_source") or "",
+        "checked_at": "",
+        "note": "该年度尚未登记，规则与题量待核对",
+    }
+
+
+def year_options(target: str, paper: str = "") -> list[dict]:
+    """列出可选年度及核对状态：已核对 / 部分待核 / 待核 / 历史样本。"""
+    if target not in TARGETS:
+        return []
+    years = set(template_years(target, paper))
+    years.update(y for (t, y) in YEAR_REGISTRY if t == target)
+    rule_year = str(TARGETS[target].get("rule_year") or "")
+    if rule_year:
+        years.add(rule_year)
+    out = []
+    for y in sorted(years, reverse=True):
+        st = year_status(target, y)
+        has_tpl = any(t == target and (not paper or p == paper) and yy == y
+                      for (t, p, yy) in PAPER_TEMPLATES)
+        st["has_template"] = has_tpl
+        st["sample_year"] = st["sample_year"] or (y if has_tpl else "")
+        out.append(st)
+    return out
+
+
+def paper_preview(target: str, paper: str = "", year: str = "") -> dict:
+    """组卷/年度预览：模板配比 + 待核字段 + 实际样本年 + 卷目登记。"""
+    tpl = template_for(target, paper, year)
+    if not tpl.get("ok"):
+        return tpl
+    st = year_status(target, str(tpl.get("target_year") or year))
+    tpl["actual_year"] = str(tpl.get("year") or tpl.get("target_year") or "")
+    tpl["sample_year"] = tpl["actual_year"] or st.get("sample_year", "")
+    tpl["year_status"] = st["status"]
+    tpl["status_label"] = st["status_label"]
+    tpl["confirmed"] = st["confirmed"]
+    if tpl.get("verified"):
+        tpl["unverified_fields"] = []
+    else:
+        tpl["unverified_fields"] = st.get("unverified_fields") or ["题量"]
+    tpl["checked_at"] = st.get("checked_at", "")
+    if tpl.get("unverified_fields"):
+        extra = f"待核字段：{'、'.join(tpl['unverified_fields'])}"
+        base = str(tpl.get("note") or "").strip()
+        tpl["note"] = (f"{base}；{extra}" if base else
+                       f"按 {tpl['sample_year']} 年配比练习；{extra}")
+    return tpl
+
+
+def catalog_record(exam: str, count: int | None = None) -> dict:
+    """卷目登记：在归类结果上补来源版本、原始题位、缺图缺题与登记状态。"""
+    meta = classify_exam(exam, count)
+    key = f"{meta.get('target')}-{meta.get('year')}-{meta.get('paper') or 'all'}"
+    rec = PAPER_CATALOG.get(key)
+    meta["catalog_key"] = key
+    meta["registered"] = bool(rec)
+    meta["source_version"] = (rec or {}).get("source_version", "")
+    meta["original_order"] = bool((rec or {}).get("original_order"))
+    meta["missing"] = list((rec or {}).get("missing") or [])
+    meta["kind"] = (rec or {}).get("kind") or meta.get("status", "")
+    meta["catalog_note"] = (rec or {}).get("note", "")
+    return meta
 
 
 def _match_query(meta: dict, q: str) -> bool:
