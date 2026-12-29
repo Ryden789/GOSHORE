@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextvars
+import copy
 import json
 import os
 import random
@@ -2446,37 +2447,109 @@ def get_related_brief(rel_paths: list[str]) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def facets() -> dict:
+# ---------------- 静态题库查询缓存（手机端切页提速） ----------------
+# facets / 考点树只依赖题库内容，与个人作答无关。完整题库（7 万题）上每次切页
+# 重算 facets 实测 2.1s（冷盘 20s+），其中 `_eff_module_sql()` 对全表逐行读
+# `data` 大字段做 json_extract 是主因。这里按「题库文件签名（含 WAL）」缓存，
+# 题库被替换或写入后签名变化自动失效；返回值做深拷贝，避免调用方改动缓存。
+_STATIC_QUERY_CACHE: dict[tuple, tuple[tuple, object]] = {}
+_STATIC_QUERY_LOCK = threading.Lock()
+
+
+def _docs_db_path() -> Path:
+    """承载 documents 的题库文件：桌面 split 为 content.db，其余（手机/legacy）为 DB_PATH。"""
+    return Path(CONTENT_DB_PATH) if split_enabled() else Path(DB_PATH)
+
+
+def _docs_db_sig() -> tuple:
+    p = _docs_db_path()
+    try:
+        st = p.stat()
+        parts: list = [str(p), st.st_mtime_ns, st.st_size]
+    except OSError:
+        return (str(p), 0, 0, 0, 0)
+    wal = Path(str(p) + "-wal")
+    try:
+        ws = wal.stat()
+        parts += [ws.st_mtime_ns, ws.st_size]
+    except OSError:
+        parts += [0, 0]
+    return tuple(parts)
+
+
+def _static_cached(key: tuple, compute):
+    sig = _docs_db_sig()
+    full_key = (_docs_db_path().as_posix(),) + key
+    with _STATIC_QUERY_LOCK:
+        hit = _STATIC_QUERY_CACHE.get(full_key)
+        if hit is not None and hit[0] == sig:
+            return copy.deepcopy(hit[1])
+    out = compute()
+    with _STATIC_QUERY_LOCK:
+        _STATIC_QUERY_CACHE[full_key] = (sig, out)
+    return copy.deepcopy(out)
+
+
+def clear_static_query_cache() -> None:
+    """清空静态题库查询缓存（题库导入/替换后可显式调用）。"""
+    with _STATIC_QUERY_LOCK:
+        _STATIC_QUERY_CACHE.clear()
+
+
+def _compute_facets() -> dict:
     conn = connect()
-    def vals(col):
-        return [
-            r[col]
+    try:
+        def vals(col):
+            return [
+                r[col]
+                for r in conn.execute(
+                    f"SELECT DISTINCT {col} FROM documents WHERE {col}!='' ORDER BY {col}"
+                )
+            ]
+
+        # 先用覆盖索引按原始 module 聚合（不读 data 大字段），再只对「常识判断」
+        # 读 data 拆分政治理论；避免全表 json_extract。
+        mod_counts = {
+            r["module"]: r["c"]
             for r in conn.execute(
-                f"SELECT DISTINCT {col} FROM documents WHERE {col}!='' ORDER BY {col}"
-            )
-        ]
-    mod_counts = {
-        r["m"]: r["c"]
-        for r in conn.execute(
-            f"SELECT {_eff_module_sql()} m, COUNT(*) c FROM documents "
-            "WHERE module!='' GROUP BY m"
-        )
-    }
-    out = {
-        "modules": sorted(mod_counts),
-        "module_counts": mod_counts,
-        "daclass": vals("daclass"),
-        "regions": vals("region"),
-        "years": vals("year"),
-        "kinds": vals("kind"),
-    }
-    counts = {
-        r["kind"] or "未分类": r["c"]
-        for r in conn.execute("SELECT kind, COUNT(*) c FROM documents GROUP BY kind")
-    }
-    out["counts"] = counts
-    conn.close()
-    return out
+                "SELECT module, COUNT(*) c FROM documents "
+                "WHERE module!='' GROUP BY module")
+        }
+        if mod_counts.get("常识判断"):
+            split = {
+                (r["s"] or ""): r["c"]
+                for r in conn.execute(
+                    "SELECT json_extract(data,'$.src') s, COUNT(*) c FROM documents "
+                    "WHERE module='常识判断' AND json_valid(data) GROUP BY s")
+            }
+            pt = split.get(POLITICAL_SRC, 0)
+            if pt:
+                rest = mod_counts["常识判断"] - pt
+                if rest > 0:
+                    mod_counts["常识判断"] = rest
+                else:
+                    mod_counts.pop("常识判断", None)
+                mod_counts[POLITICAL_THEORY] = pt
+        out = {
+            "modules": sorted(mod_counts),
+            "module_counts": mod_counts,
+            "daclass": vals("daclass"),
+            "regions": vals("region"),
+            "years": vals("year"),
+            "kinds": vals("kind"),
+        }
+        counts = {
+            r["kind"] or "未分类": r["c"]
+            for r in conn.execute("SELECT kind, COUNT(*) c FROM documents GROUP BY kind")
+        }
+        out["counts"] = counts
+        return out
+    finally:
+        conn.close()
+
+
+def facets() -> dict:
+    return _static_cached(("facets",), _compute_facets)
 
 
 def library_summary() -> dict:
@@ -3842,13 +3915,17 @@ def random_paper(module: str = "", kaodian: str = "", n: int = 10,
 
 def kaodian_list() -> list[dict]:
     """考点分布（真题），供组卷筛选（政治理论按有效模块单列）。"""
-    conn = connect()
-    rows = conn.execute(
-        f"SELECT {_eff_module_sql()} module, kaodian, COUNT(*) c FROM documents "
-        "WHERE kind='真题' AND kaodian!='' GROUP BY module, kaodian ORDER BY c DESC"
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    def compute() -> list[dict]:
+        conn = connect()
+        try:
+            rows = conn.execute(
+                f"SELECT {_eff_module_sql()} module, kaodian, COUNT(*) c FROM documents "
+                "WHERE kind='真题' AND kaodian!='' GROUP BY module, kaodian ORDER BY c DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+    return _static_cached(("kaodian_list",), compute)
 
 
 def kaodian_tree(module: str, top: int = 10) -> list[dict]:
@@ -3857,30 +3934,36 @@ def kaodian_tree(module: str, top: int = 10) -> list[dict]:
     长尾考点不逐个列出（AI 标注文本变体过多），统一通过「整个大类混合练」覆盖。
     返回节点：{name, total, children:[{name, prefix(完整前缀，抽题用), n}]}。"""
     import re as _re
-    conn = connect()
-    frag, margs = _module_where(module)
-    rows = conn.execute(
-        f"SELECT kaodian, COUNT(*) c FROM documents WHERE kind='真题' AND {frag}"
-        " GROUP BY kaodian", tuple(margs)).fetchall()
-    conn.close()
-    tree: dict[str, dict] = {}
-    for r in rows:
-        k = _re.sub(r"（[^）]*）|\([^)]*\)", "", r["kaodian"] or "").strip()
-        if not k:
-            continue
-        big, _, sub = k.partition(" / ")
-        node = tree.setdefault(big, {"name": big, "total": 0, "subs": {}})
-        node["total"] += r["c"]
-        key = sub or big
-        node["subs"][key] = node["subs"].get(key, 0) + r["c"]
-    out = sorted(tree.values(), key=lambda x: -x["total"])
-    for n in out:
-        subs = sorted(n.pop("subs").items(), key=lambda x: -x[1])
-        n["children"] = [
-            {"name": s, "prefix": f"{n['name']} / {s}" if " / " not in s
-             else s, "n": c}
-            for s, c in subs[:top] if c >= 2]
-    return out
+
+    def compute() -> list[dict]:
+        conn = connect()
+        try:
+            frag, margs = _module_where(module)
+            rows = conn.execute(
+                f"SELECT kaodian, COUNT(*) c FROM documents WHERE kind='真题' AND {frag}"
+                " GROUP BY kaodian", tuple(margs)).fetchall()
+        finally:
+            conn.close()
+        tree: dict[str, dict] = {}
+        for r in rows:
+            k = _re.sub(r"（[^）]*）|\([^)]*\)", "", r["kaodian"] or "").strip()
+            if not k:
+                continue
+            big, _, sub = k.partition(" / ")
+            node = tree.setdefault(big, {"name": big, "total": 0, "subs": {}})
+            node["total"] += r["c"]
+            key = sub or big
+            node["subs"][key] = node["subs"].get(key, 0) + r["c"]
+        out = sorted(tree.values(), key=lambda x: -x["total"])
+        for n in out:
+            subs = sorted(n.pop("subs").items(), key=lambda x: -x[1])
+            n["children"] = [
+                {"name": s, "prefix": f"{n['name']} / {s}" if " / " not in s
+                 else s, "n": c}
+                for s, c in subs[:top] if c >= 2]
+        return out
+
+    return _static_cached(("kaodian_tree", str(module or ""), int(top)), compute)
 
 
 def exam_days_left(exam_date: str | None, today: _date | None = None) -> int | None:

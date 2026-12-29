@@ -385,3 +385,47 @@ def test_mobile_server_parity_source():
     post = src.index('elif path == "/api/settings"', first + 1)
     block = src[post:post + 2500]
     assert "exam_targets_patch(b)" in block
+
+
+# ---------------- 静态题库查询缓存（切页提速） ----------------
+
+def test_static_query_cache_hit_and_invalidation(seeded):
+    """facets/考点树命中缓存且返回副本；题库写入后按文件签名自动失效。"""
+    f1 = seeded.facets()
+    assert "政治理论" in f1["modules"] and "常识判断" in f1["modules"]
+    f2 = seeded.facets()
+    assert f2 == f1
+    f2["modules"].append("脏数据")          # 调用方改返回值不影响缓存
+    assert "脏数据" not in seeded.facets()["modules"]
+
+    t1 = seeded.kaodian_tree("判断推理")
+    t2 = seeded.kaodian_tree("判断推理")
+    assert t1 == t2
+    kl = seeded.kaodian_list()
+    assert any(x["module"] == "政治理论" for x in kl)
+
+    conn = seeded.connect()
+    conn.execute(
+        "INSERT INTO documents(path,kind,qid,title,module,data) VALUES(?,?,?,?,?,?)",
+        ("zz/new-mod.md", "真题", "zz-1", "新模块题", "新模块", '{"src":""}'))
+    conn.commit()
+    conn.close()
+    f3 = seeded.facets()
+    assert "新模块" in f3["modules"]
+
+    seeded.clear_static_query_cache()
+    assert "政治理论" in seeded.facets()["modules"]
+
+
+def test_static_query_cache_skips_recompute(seeded, monkeypatch):
+    """缓存命中时不再重算（切页不再触发整表扫描）。"""
+    seeded.facets()
+    seeded.kaodian_tree("判断推理")
+
+    def boom():
+        raise AssertionError("缓存命中时不应重算")
+
+    monkeypatch.setattr(seeded, "_compute_facets", boom)
+    assert "政治理论" in seeded.facets()["modules"]
+    monkeypatch.setattr(seeded, "_static_cached", seeded._static_cached)
+    assert seeded.kaodian_tree("判断推理") == seeded.kaodian_tree("判断推理")

@@ -2745,8 +2745,21 @@ def start(db_path: str, img_dir: str, web_dir: str) -> int:
     _httpd.daemon_threads = True
     t = threading.Thread(target=_httpd.serve_forever, daemon=True)
     t.start()
-    _startup_selfcheck()
+    # 自检与静态题库缓存预热放后台：start() 立即返回端口，WebView 不必等整表扫描；
+    # 预热完成后首次进入练习/组卷页无需再等 facets 计算（完整题库冷算可达数秒）。
+    threading.Thread(target=_warm_and_selfcheck, daemon=True).start()
     return _httpd.server_address[1]
+
+
+def _warm_and_selfcheck() -> None:
+    """后台预热静态题库缓存（facets/考点树）后执行启动自检。"""
+    try:
+        db.facets()
+        db.kaodian_tree("判断推理")
+        db.kaodian_list()
+    except Exception as e:  # 预热失败不影响服务，首次请求会按需重算
+        print(f"[WARN] 静态题库缓存预热失败：{e}")
+    _startup_selfcheck()
 
 
 def _startup_selfcheck() -> None:

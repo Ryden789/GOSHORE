@@ -325,6 +325,8 @@ const TODO_ROUTES = [];
 
 let ME = null;
 let mFacetsCache = null;
+let mKaodianTreeCache = null;   // 练习页「判断推理」考点树：题库不变时复用，避免每次切页重拉
+function clearStaticCaches() { mFacetsCache = null; mKaodianTreeCache = null; }
 
 /* 页面/题目切入动画：重排后重播，毫秒级、无白屏 */
 function animIn(el) {
@@ -588,6 +590,7 @@ async function renderLogin() {
       const r = await api("/api/backup/import",
                           { name: file.name, data_b64: btoa(bin) });
       if (!r.ok) { errEl.textContent = "恢复失败：" + r.error; return; }
+      clearStaticCaches();
       if (r.accounts) {
         toast(`✅ 已恢复 ${r.accounts.length} 个账号（${r.answers} 次作答），请直接登录`);
         renderLogin();  // 刷新本机账号列表
@@ -2222,7 +2225,8 @@ const FORMULA_TYPES = [
 
 async function renderPractice(auto = "") {
   const [facets, stats, drafts, tgt] = await Promise.all([
-    api("/api/facets"),
+    (mFacetsCache ? Promise.resolve(mFacetsCache)
+      : api("/api/facets").then(f => (mFacetsCache = f))),
     api("/api/stats").catch(() => ({})),
     DraftPaper.list(),
     api("/api/exam-targets").catch(() => null)
@@ -2716,7 +2720,9 @@ async function renderPractice(auto = "") {
 
   // 判断考点树
   try {
-    const r = await api("/api/kaodian-tree?module=" + encodeURIComponent("判断推理"));
+    const r = mKaodianTreeCache
+      ? mKaodianTreeCache
+      : (mKaodianTreeCache = await api("/api/kaodian-tree?module=" + encodeURIComponent("判断推理")));
     const kb = $("#kdBox");
     if (!kb) return;   // 已切走页面：不再往已卸载 DOM 写（否则会覆盖新页面）
     kb.innerHTML = (r.items || []).map(big => `
@@ -4789,6 +4795,7 @@ async function renderImport() {
           el.innerHTML = `<div class="card"><div class="empty" style="color:var(--cinnabar)">${esc(r.error)}</div></div>`;
           return;
         }
+        clearStaticCaches();
         const skipNote = [
           r.duplicates ? `跳过重复 ${r.duplicates} 题` : "",
           r.cross_paper ? `跨卷复用 ${r.cross_paper} 题` : "",
@@ -5403,6 +5410,7 @@ async function renderSettings() {
       el.textContent = "恢复失败：" + r.error;
       return;
     }
+    clearStaticCaches();
     if (r.accounts) {
       // 整包恢复：账号库已替换，回到登录页用原账号密码登录
       el.textContent = `✅ 已恢复 ${r.accounts.length} 个账号（${r.answers} 次作答），请重新登录`;
