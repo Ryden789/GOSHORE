@@ -173,12 +173,14 @@ def clean_chaquopy_temp() -> None:
                 pass
 
 
-def build_assets(sample: bool, img_dir: str) -> Path:
+def build_assets(sample: bool, img_dir: str, allow_missing: bool = False) -> Path:
     cmd = [sys.executable, str(ROOT / "scripts" / "build_mobile_assets.py")]
     if sample:
         cmd.append("--sample")
     if img_dir:
         cmd += ["--img-dir", img_dir]
+    if allow_missing:
+        cmd.append("--allow-missing")
     _run(cmd, cwd=ROOT)
     assets = SAMPLE_ASSETS if sample else FULL_ASSETS
     if not (assets / "payload.zip").is_file():
@@ -235,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version-code", type=int, default=8)
     ap.add_argument("--version-name", default="1.7")
     ap.add_argument("--img-dir", default="", help="显式配图输入（目录或 zip）")
+    ap.add_argument("--allow-missing", action="store_true",
+                    help="允许跳过缺失配图并记录清单（默认缺图即失败）")
     ap.add_argument("--sdk-dir", default="")
     ap.add_argument("--keystore", default="")
     ap.add_argument("--keystore-password", default="")
@@ -269,7 +273,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         prepare_mobile_py()
-        assets = build_assets(sample, args.img_dir)
+        assets = build_assets(sample, args.img_dir, args.allow_missing)
         sdk = find_sdk(args.sdk_dir)
         apksigner = find_build_tool(sdk, "apksigner")
         aapt = find_build_tool(sdk, "aapt")
@@ -336,6 +340,14 @@ def main(argv: list[str] | None = None) -> int:
                 inputs["sample_db_sha256"] = _sha256(sample_db)
             if sample_img.is_file():
                 inputs["sample_img_sha256"] = _sha256(sample_img)
+        missing_images: list[str] = []
+        manifest = assets / "missing_images.json"
+        if manifest.is_file():
+            try:
+                missing_images = json.loads(
+                    manifest.read_text(encoding="utf-8")).get("images", [])
+            except (OSError, ValueError):
+                missing_images = []
         meta = {
             "schema": 1,
             "built_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -359,6 +371,8 @@ def main(argv: list[str] | None = None) -> int:
                 "schemes": sign["schemes"],
             },
         }
+        if missing_images:
+            meta["missing_images"] = missing_images
         meta_path = dist_dir / (name[:-4] + ".build.json")
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n",
                              encoding="utf-8")

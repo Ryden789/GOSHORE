@@ -229,11 +229,12 @@ def pack_update(src: str = SRC, prev_db: str = "", dist: str = DIST,
 
 
 def build_all(src: str = SRC, assets_dir: str = "", img_src: str = "",
-              prep_db: str = "") -> None:
+              prep_db: str = "", allow_missing: bool = False) -> None:
     """完整构建：payload.zip（题库+图片）+ 手机前端 → mobile_assets。
 
     src 可指定示例库（P0-3 公开版只带 240 道示例题），assets_dir 可隔离
     示例资产，避免覆盖本地完整版产物；img_src 显式指定配图目录或 zip。
+    allow_missing=True 时跳过缺失配图并写出 missing_images.json（默认仍失败）。
     """
     assets = assets_dir or os.path.join(PREP, "mobile_assets")
     os.makedirs(assets, exist_ok=True)
@@ -276,19 +277,33 @@ def build_all(src: str = SRC, assets_dir: str = "", img_src: str = "",
             print("[x] 缺少 %d 张配图：" % len(missing))
             for p in missing[:10]:
                 print("   -", p)
-            raise RuntimeError(
-                "配图引用校验失败：缺少 %d 张图（输入 %s）"
-                % (len(missing), source.path))
+            if not allow_missing:
+                raise RuntimeError(
+                    "配图引用校验失败：缺少 %d 张图（输入 %s）"
+                    % (len(missing), source.path))
+            print("[!] --allow-missing：跳过缺失配图，仅打包存在的 %d 张"
+                  % (len(paths) - len(missing)))
+        missing_manifest = os.path.join(assets, "missing_images.json")
+        if missing:
+            with open(missing_manifest, "w", encoding="utf-8") as f:
+                json.dump({"count": len(missing), "images": missing,
+                           "source": source.path}, f,
+                          ensure_ascii=False, indent=2)
+        elif os.path.exists(missing_manifest):
+            os.remove(missing_manifest)
 
         # 3) payload.zip：数据库（DEFLATE 压缩）+ 图片（STORED，图片已压缩）
         zip_path = os.path.join(assets, "payload.zip")
         if os.path.exists(zip_path):
             os.remove(zip_path)
         print("打包 payload.zip…")
+        missing_set = set(missing)
         with zipfile.ZipFile(zip_path, "w") as zf:
             zf.write(dst_db, "goshor.db",
                      compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
             for p in sorted(paths):
+                if p in missing_set:
+                    continue
                 source.write_to(zf, p, "img/" + p)
         print("payload.zip: %.1f MB" % (os.path.getsize(zip_path) / 1024 / 1024))
     finally:
@@ -367,14 +382,16 @@ if __name__ == "__main__":
                       "（用 tools/make_sample_images.py 生成，或 --img-dir 指定）")
                 sys.exit(1)
             try:
-                build_all(sample_src, sample_assets, img_src=img)
+                build_all(sample_src, sample_assets, img_src=img,
+                          allow_missing="--allow-missing" in sys.argv)
             except RuntimeError as e:
                 print("[x]", e)
                 sys.exit(1)
         else:
             img = _arg_value("--img-dir") or os.environ.get("GOSHORE_IMG_DIR", "")
             try:
-                build_all(img_src=img)
+                build_all(img_src=img,
+                          allow_missing="--allow-missing" in sys.argv)
             except RuntimeError as e:
                 print("[x]", e)
                 sys.exit(1)
