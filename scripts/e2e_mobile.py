@@ -3203,9 +3203,14 @@ def check_browser():
             for i, ans in enumerate(answers):
                 code, st = http_post(f"/api/interview/session/{sid}/answer",
                                      {"round_no": i, "answer": ans,
-                                      "submit_key": f"e2e-p2-{i}"})
+                                      "submit_key": f"e2e-p2-{i}",
+                                      "think_ms": 1200, "answer_ms": 30000 + i * 5000})
                 if code != 200:
                     problems.append(f"第 {i + 1} 轮提交失败：HTTP {code}")
+            code, hint = http_get(f"/api/interview/session/{sid}/hints")
+            if (code != 200 or not hint.get("self_check")
+                    or not hint.get("preset_followups") or "reference" in hint):
+                problems.append("点评失败降级内容（预置追问/自评清单）异常")
             code, dup = http_post(f"/api/interview/session/{sid}/answer",
                                   {"round_no": 0, "answer": answers[0],
                                    "submit_key": "e2e-p2-0"})
@@ -3236,6 +3241,22 @@ def check_browser():
                 problems.append("重说未给出前后对照句")
             if rt.get("report", {}).get("scores", {}).get("avg_total") != 80.0:
                 problems.append("重说后首次成绩被覆盖")
+            r0 = [r for r in got.get("rounds") or []
+                  if r["kind"] == "answer" and r["round_no"] == 0]
+            if not r0 or r0[0].get("answer_ms") != 30000:
+                problems.append("计时用时未随本轮保存")
+            code, rts = http_post(f"/api/interview/session/{sid}/score",
+                                  {"round_no": 0, "content": 90, "logic": 90,
+                                   "express": 80, "comment": "重说点评",
+                                   "kind": "retell", "attempt": 1})
+            if code != 200:
+                problems.append(f"重说评分写入失败：HTTP {code}")
+            code, got2 = http_get(f"/api/interview/session/{sid}")
+            sc2 = (got2.get("report") or {}).get("scores") or {}
+            if sc2.get("retell_graded") != 1 or sc2.get("retell_avg_total") != 87.0:
+                problems.append(f"修订表现聚合异常：{sc2.get('retell_avg_total')}")
+            if sc2.get("avg_total") != 80.0:
+                problems.append("重说评分改动了首次三轮均值")
 
             # 3) 专题复算 / 示例库自查 / 年度与配置
             code, chk = http_get("/api/topics/sample-check")
@@ -3253,11 +3274,34 @@ def check_browser():
             code, pv = http_get("/api/exam-year-preview?target=guokao&paper=city&year=2027")
             if code != 200 or pv.get("verified") is not False:
                 problems.append("年度预览未标注待核")
+            if (opt.get("2026") or {}).get("rule", {}).get("agency") != "国家公务员局":
+                problems.append("招录规则未登记招录机关")
+            code, yd = http_get("/api/exam-year-diff?target=guokao&old=2026&new=2027")
+            if code != 200 or (yd.get("changed_count") or 0) < 3:
+                problems.append(f"年度变更对照异常：{yd.get('changed_count')}")
+            if not ((tp.get("topic") or {}).get("source") or {}).get("authorization"):
+                problems.append("地方专题缺少授权范围")
             code, ver = http_post("/api/exam-config/versions", {"note": "e2e-p2"})
             vid = (ver.get("version") or {}).get("id")
             code, back = http_post("/api/exam-config/versions", {"restore": vid})
             if not back.get("ok"):
                 problems.append(f"配置版本恢复失败：HTTP {code}")
+
+            # 3b) 纠错记录：新增 → 待提醒 → 标记已提醒
+            code, cc = http_post("/api/content-corrections", {
+                "old_conclusion": "E2E 旧结论", "new_basis": "E2E 新依据",
+                "affected": ["grass-A"], "target_type": "topic",
+                "target_id": "grassland", "action_date": "2026-12-29"})
+            ccid = (cc.get("item") or {}).get("id")
+            if code != 200 or not ccid:
+                problems.append(f"纠错记录新增失败：HTTP {code}")
+            else:
+                code, pend = http_get("/api/content-corrections?pending=1")
+                if (pend.get("pending") or 0) < 1:
+                    problems.append("纠错记录未计入待提醒")
+                code, ack = http_post(f"/api/content-corrections/{ccid}/ack", {})
+                if not ack.get("ok"):
+                    problems.append(f"纠错标记已提醒失败：HTTP {code}")
 
             # 4) 桌面：面试页开练 + 逐轮提交 + 结束看参考
             stage = "desktop-interview"
@@ -3268,6 +3312,9 @@ def check_browser():
                      timeout=30000)
             pv2.wait_for_selector("#ivScen", timeout=15000)
             pv2.select_option("#ivScen", "gk_general")
+            pv2.locator("#ivTimerChk").check()
+            if "练习时长" not in pv2.locator("#ivSessClock").inner_text():
+                problems.append("计时未显示练习时长")
             pv2.locator("#ivSessStart").click()
             pv2.wait_for_selector("#ivSessA", timeout=15000)
             for i, ans in enumerate(answers):
@@ -3275,14 +3322,54 @@ def check_browser():
                 pv2.locator("#ivSessGo").click()
                 if i < 2:
                     pv2.wait_for_function(
-                        "n => (document.getElementById('ivSessBody') || {}).innerText"
+                        "n => ((document.getElementById('ivSessBody') || {}).innerText || '')"
                         ".includes('第 ' + n + ' 轮')", arg=i + 2, timeout=15000)
             pv2.wait_for_function(
-                "() => (document.getElementById('ivSessBody') || {}).innerText.includes('自评清单')",
+                "() => ((document.getElementById('ivSessBody') || {}).innerText || '').includes('自评清单')",
                 timeout=15000)
             pv2.wait_for_function(
-                "() => (document.getElementById('ivSessBody') || {}).innerText.includes('参考要点')",
+                "() => ((document.getElementById('ivSessBody') || {}).innerText || '').includes('参考要点')",
                 timeout=10000)
+            # 重说：保存后出现前后对照与修订表现
+            pv2.fill("#ivSessRetell", "我先登记地址，马上联系车队，半小时内把联系结果回复您。")
+            pv2.locator("#ivSessRetellGo").click()
+            pv2.wait_for_function(
+                "() => ((document.getElementById('ivSessBody') || {}).innerText || '').includes('改后：')",
+                timeout=15000)
+            if "修订表现" not in pv2.locator("#ivSessBody").inner_text():
+                problems.append("结束后未列出修订表现")
+            pv2.screenshot(path=str(REPO / "logs" / "2026-12-29-exam-p2-001-desktop-interview.png"))
+
+            # 点评失败降级：展示预置追问与自评清单（拦截点评接口返回 500）
+            pv2.route("**/api/interview/grade", lambda r: r.fulfill(
+                status=500, content_type="text/plain", body="e2e degrade"))
+            pv2.locator("#ivSessBody .iv-grade").first.click()
+            pv2.wait_for_function(
+                "() => ((document.getElementById('ivSessOut') || {}).innerText || '').includes('预置追问')",
+                timeout=15000)
+            deg = pv2.locator("#ivSessOut").inner_text()
+            if "自评清单" not in deg:
+                problems.append("点评失败未展示自评清单")
+            pv2.screenshot(path=str(REPO / "logs" / "2026-12-29-exam-p2-001-desktop-degrade.png"))
+            pv2.unroute("**/api/interview/grade")
+
+            # 设置页：内容纠错记录（已提醒条目可见）
+            pv2.goto(BASE + "/index.html#/settings", wait_until="domcontentloaded",
+                     timeout=30000)
+            pv2.wait_for_function(
+                "() => ((document.getElementById('ccList') || {}).innerText || '')"
+                ".includes('E2E 旧结论')", timeout=15000)
+            if "已提醒" not in pv2.locator("#ccList").inner_text():
+                problems.append("设置页纠错记录未显示已提醒状态")
+
+            # 组卷页模板区：年度变更对照按钮
+            pv2.goto(BASE + "/index.html#/paper", wait_until="domcontentloaded",
+                     timeout=30000)
+            pv2.wait_for_selector("#yearDiffBtn", timeout=15000)
+            pv2.locator("#yearDiffBtn").click()
+            pv2.wait_for_function(
+                "() => ((document.getElementById('yearDiffMsg') || {}).innerText || '').includes('→')",
+                timeout=15000)
             if errs:
                 problems.append("页面 JS 错误：" + "；".join(errs[:3]))
             pv2.close()
@@ -3295,20 +3382,31 @@ def check_browser():
             pv3.goto(BASE + "/m/#/interview", wait_until="domcontentloaded", timeout=30000)
             pv3.wait_for_selector("#ivScen", timeout=15000)
             pv3.select_option("#ivScen", "nm_county")
+            pv3.locator("#ivTimerChk").check()
             pv3.locator("#ivSessStart").click()
             pv3.wait_for_selector("#ivSessA", timeout=15000)
             pv3.fill("#ivSessA", "我先登记地址和漏收时间，老人没有智能手机，我请联络员上门说明。")
             pv3.locator("#ivSessGo").click()
             pv3.wait_for_function(
-                "() => (document.getElementById('ivSessBody') || {}).innerText.includes('第 2 轮')",
+                "() => ((document.getElementById('ivSessBody') || {}).innerText || '').includes('第 2 轮')",
                 timeout=15000)
+            body3 = pv3.locator("#ivSessBody").inner_text()
+            if "已知事实" not in body3:
+                problems.append("手机端未展示已知事实披露")
+            pv3.fill("#ivSessRetell", "我先登记地址，马上联系车队，半小时内把联系结果回复您。")
+            pv3.locator("#ivSessRetellGo").click()
+            pv3.wait_for_function(
+                "() => ((document.getElementById('ivSessBody') || {}).innerText || '').includes('改后：')",
+                timeout=15000)
+            pv3.screenshot(path=str(REPO / "logs" / "2026-12-29-exam-p2-001-mobile-interview.png"))
             pv3.close()
 
             record(not problems, P2_NAME,
                    "；".join(problems[:6]) if problems else
-                   "四情境三轮追问、重复提交幂等、三轮均值 80 与重说对照、"
-                   "专题 21 分钟复算、示例库三专题自查、缺配比年度待核字段与样本年、"
-                   "配置版本恢复、桌面开练到参考要点、手机进入第二轮均通过")
+                   "四情境三轮追问、重复提交幂等、三轮均值 80 与重说对照、重说点评 87 分不覆盖首次成绩、"
+                   "计时保存、降级预置追问与自评清单、专题 21 分钟复算与授权范围、示例库三专题自查、"
+                   "缺配比年度待核字段与样本年、招录规则与年度变更对照、配置版本恢复、纠错记录新增/已提醒、"
+                   "桌面计时/重说/降级/纠错/年度对照、手机事实披露与重说、两端截图均通过")
         except Exception as e:
             record(False, P2_NAME, f"异常[{stage}]：{e}")
 

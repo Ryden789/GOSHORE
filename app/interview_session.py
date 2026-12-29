@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import copy
 import difflib
 import re
 
@@ -85,7 +86,7 @@ SCENARIOS: list[dict] = [
             "1": [
                 {"id": "b1_conclusion", "kind": "missing_action",
                  "when": {"any_terms": [["确认", "认定", "属实", "确实替换"]],
-                          "all_missing": [["职责", "移送", "核查", "记录", "证据"]]},
+                          "all_missing": [["证据", "编号", "核实", "核查", "记录"]]},
                  "ask": "哪条现有证据足以确认设备身份？",
                  "reason": "首答直接下结论，未说明可支撑结论的证据",
                  "focus": ["证据来源", "结论边界"]},
@@ -241,19 +242,32 @@ SCENARIOS: list[dict] = [
 _SCENARIO_MAP = {s["id"]: s for s in SCENARIOS}
 _PUNCT_RE = re.compile(r"\s+")
 
+# 版本存档：发布时冻结当前内容；旧会话继续练习与回放始终用其会话版本。
+_ARCHIVE: dict[tuple[str, int], dict] = {
+    (s["id"], SCENARIO_VERSION): copy.deepcopy(s) for s in SCENARIOS
+}
+
 
 def scenario_list() -> list[dict]:
     """公开情境列表（不含参考要点与自评清单）。"""
     return [public_scenario(s["id"]) for s in SCENARIOS]
 
 
-def get_scenario(scid: str) -> dict | None:
-    return _SCENARIO_MAP.get(str(scid or ""))
+def get_scenario(scid: str, version: int | None = None) -> dict | None:
+    """按会话版本取情境内容；未指定版本取当前版本。"""
+    sid = str(scid or "")
+    if version:
+        arch = _ARCHIVE.get((sid, int(version)))
+        if arch:
+            return arch
+        if int(version) != SCENARIO_VERSION:
+            return None
+    return _SCENARIO_MAP.get(sid)
 
 
-def public_scenario(scid: str) -> dict | None:
+def public_scenario(scid: str, version: int | None = None) -> dict | None:
     """练习进行中可见的情境信息：只给已知事实与首问，参考要点留到结束。"""
-    s = get_scenario(scid)
+    s = get_scenario(scid, version)
     if not s:
         return None
     return {
@@ -261,7 +275,7 @@ def public_scenario(scid: str) -> dict | None:
         "target": s["target"], "paper": s["paper"], "category": s["category"],
         "situation": s["situation"], "facts": list(s["facts"]),
         "question": s["question"], "rounds_planned": ROUNDS_PLANNED,
-        "scenario_version": SCENARIO_VERSION,
+        "scenario_version": SCENARIO_VERSION if version is None else int(version),
     }
 
 
@@ -296,13 +310,16 @@ def _match_branch(branch: dict, answer: str) -> bool:
     return True
 
 
-def next_question(scid: str, round_no: int, answer: str) -> dict:
+def next_question(scid: str, round_no: int, answer: str,
+                  version: int | None = None) -> dict:
     """根据上一轮回答选择下一轮追问。
 
     `round_no` 是刚提交的轮次（0 = 首答），返回的是第 `round_no + 1` 轮问题。
     返回 source=branch 表示命中情境分支，general 表示回落到通用分支。
+    分支由回答中的关键词触发时必须能定位到原答原句（`quote`），
+    定位不到就跳过该分支；全部候选都定位不到时回落到通用分支。
     """
-    s = get_scenario(scid)
+    s = get_scenario(scid, version)
     if not s:
         return {"ok": False, "error": "未知情境"}
     target_round = int(round_no) + 1
@@ -310,21 +327,47 @@ def next_question(scid: str, round_no: int, answer: str) -> dict:
         return {"ok": True, "finished": True, "round_no": target_round}
     cands = (s.get("branches") or {}).get(str(target_round)) or []
     for b in cands:
-        if _match_branch(b, answer):
-            quote = _quote(answer, _flatten(b.get("when") or {}))
-            return {
-                "ok": True, "finished": False, "round_no": target_round,
-                "question": b["ask"], "source": "branch", "branch_id": b["id"],
-                "kind": b.get("kind", ""), "reason": b.get("reason", ""),
-                "quote": quote, "focus": list(b.get("focus") or []),
-            }
+        if not _match_branch(b, answer):
+            continue
+        when = b.get("when") or {}
+        quote = _quote(answer, _flatten(when))
+        if when.get("any_terms") and not quote:
+            continue        # 回答命中关键词却找不到可核原句 → 不用该分支
+        return {
+            "ok": True, "finished": False, "round_no": target_round,
+            "question": b["ask"], "source": "branch", "branch_id": b["id"],
+            "kind": b.get("kind", ""), "reason": b.get("reason", ""),
+            "quote": quote, "focus": list(b.get("focus") or []),
+        }
     fb = (s.get("fallback") or {}).get(str(target_round)) or {}
     return {
         "ok": True, "finished": False, "round_no": target_round,
         "question": fb.get("ask") or s["question"], "source": "general",
         "branch_id": "", "kind": "general",
-        "reason": fb.get("reason", "模型无法提供可核原句，回落到通用分支"),
-        "quote": _quote(answer, []), "focus": [],
+        "reason": fb.get("reason", "无法定位可核原句，回落到通用分支"),
+        "quote": "", "focus": [],
+    }
+
+
+def hints(scid: str, version: int | None = None) -> dict:
+    """点评失败时的降级内容：预置追问与自评清单（不给参考要点）。"""
+    s = get_scenario(scid, version)
+    if not s:
+        return {"ok": False, "error": "未知情境"}
+    preset: list[dict] = []
+    for rnd in ("1", "2"):
+        for b in (s.get("branches") or {}).get(rnd) or []:
+            preset.append({"round_no": int(rnd), "question": b["ask"],
+                           "focus": list(b.get("focus") or [])})
+        fb = (s.get("fallback") or {}).get(rnd) or {}
+        if fb.get("ask"):
+            preset.append({"round_no": int(rnd), "question": fb["ask"],
+                           "focus": []})
+    return {
+        "ok": True, "scenario": s["id"], "title": s["title"],
+        "self_check": list(s["self_check"]),
+        "preset_followups": preset,
+        "note": "在线点评不可用时，可先按预置追问与自评清单自查；恢复网络后可对任一已答轮次补评。",
     }
 
 
@@ -343,7 +386,7 @@ def round_total(content, logic, express) -> float:
 
 
 def aggregate(rounds: list[dict]) -> dict:
-    """对已有效评分的作答轮次求均值；重说记录不计入首次成绩。"""
+    """对已有效评分的作答轮次求均值；重说记录另列修订表现，不计入首次成绩。"""
     answers = [r for r in rounds if str(r.get("kind") or "answer") != "retell"]
     graded = [r for r in answers if str(r.get("grade_status") or "") == "graded"]
     per_round = [{
@@ -353,12 +396,24 @@ def aggregate(rounds: list[dict]) -> dict:
         "logic": _num(r.get("logic_score")),
         "express": _num(r.get("express_score")),
     } for r in graded]
+    retells = [{
+        "round_no": r.get("round_no"), "attempt": r.get("attempt") or 1,
+        "graded": str(r.get("grade_status") or "") == "graded",
+        "total": (round_total(r.get("content_score"), r.get("logic_score"),
+                              r.get("express_score"))
+                  if str(r.get("grade_status") or "") == "graded" else None),
+        "content": _num(r.get("content_score")),
+        "logic": _num(r.get("logic_score")),
+        "express": _num(r.get("express_score")),
+        "change": r.get("change") or {},
+    } for r in rounds if str(r.get("kind") or "") == "retell"]
 
     def _avg(key):
         if not per_round:
             return None
         return round(sum(x[key] for x in per_round) / len(per_round), 1)
 
+    retell_totals = [x["total"] for x in retells if x["total"] is not None]
     return {
         "rounds": len(answers),
         "graded": len(graded),
@@ -368,6 +423,10 @@ def aggregate(rounds: list[dict]) -> dict:
         "avg_express": _avg("express"),
         "per_round": per_round,
         "ungraded": len(answers) - len(graded),
+        "retells": retells,
+        "retell_graded": len(retell_totals),
+        "retell_avg_total": (round(sum(retell_totals) / len(retell_totals), 1)
+                             if retell_totals else None),
     }
 
 
@@ -389,9 +448,9 @@ def retell_change(before: str, after: str) -> dict:
             "after": after[:160], "ratio": 1.0}
 
 
-def report(scid: str, rounds: list[dict]) -> dict:
-    """结束后才给出的报告：参考要点、自评清单、逐轮与聚合成绩。"""
-    s = get_scenario(scid)
+def report(scid: str, rounds: list[dict], version: int | None = None) -> dict:
+    """结束后才给出的报告：参考要点、自评清单、逐轮与聚合成绩、重说修订表现。"""
+    s = get_scenario(scid, version)
     if not s:
         return {"ok": False, "error": "未知情境"}
     agg = aggregate(rounds)
@@ -404,6 +463,7 @@ def report(scid: str, rounds: list[dict]) -> dict:
         "reference": s["reference"],
         "self_check": list(s["self_check"]),
         "scores": agg,
+        "retells": agg["retells"],
         "note": ("在线点评不可用时可按自评清单自评，本轮不计入成绩；"
                  "时限与形式以招录机关当年面试公告为准。"),
     }

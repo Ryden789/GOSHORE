@@ -207,3 +207,105 @@ def test_c11_api_sample_check(client):
     assert body["ok"] and len(body["pilot"]) == 3
     detail = client.get("/api/topics/port_service").json()
     assert detail["topic"]["calc"][0]["display"] == "21 分钟"
+
+
+# ---------------- 补全项：年度对照、招录规则、授权范围、纠错记录、点评写分 ----------------
+
+def test_year_rule_registry_and_diff():
+    """招录规则登记（机关/职位类别/适用范围）与年度变更对照表。"""
+    st = exam_targets.year_status("guokao", "2026")
+    rule = st["rule"]
+    assert rule["agency"] == "国家公务员局"
+    assert any("行政执法类" in x for x in rule["position_types"])
+    assert "内蒙古" in rule["scope"]
+    assert rule["source"] and rule["year"] == "2026"
+
+    diff = exam_targets.year_diff("guokao", "2026", "2027")
+    assert diff["target"] == "guokao" and diff["old"] == "2026" and diff["new"] == "2027"
+    by_field = {x["field"]: x for x in diff["items"]}
+    assert by_field["status_label"]["before"] == "已核对"
+    assert by_field["status_label"]["after"] == "部分待核"
+    assert by_field["unverified_fields"]["changed"] is True
+    assert "题量" in by_field["unverified_fields"]["after"]
+    assert by_field["rule.agency"]["changed"] is False
+    assert diff["changed_count"] >= 3
+
+    api = TestClient(app).get(
+        "/api/exam-year-diff?target=guokao&old=2026&new=2027").json()
+    assert api["changed_count"] == diff["changed_count"]
+
+
+def test_topic_authorization_required():
+    """地方专题必须登记授权范围，缺失时加载校验失败。"""
+    topics = {t["id"]: t for t in local_topics.list_topics()}
+    for t in topics.values():
+        assert t["source"].get("authorization")
+    assert "授权" in local_topics.public_topic(
+        local_topics.load_asset()["topics"][0])["source"]["authorization"]
+
+    import copy
+    bad = copy.deepcopy(local_topics.load_asset()["topics"][0])
+    bad["source"].pop("authorization", None)
+    with pytest.raises(local_topics.LocalTopicError):
+        local_topics._validate_topic(bad)
+
+
+def test_content_corrections_db_and_api(client):
+    """纠错记录：旧结论/新依据/影响题目/处理日期，未提醒→已提醒。"""
+    r = client.post("/api/content-corrections", json={
+        "old_conclusion": "草原专题合计存活率按 80% 记",
+        "new_basis": "按存活株数加权 3.9÷5=78%",
+        "affected": ["grass-A", "grass-calc-1"],
+        "target_type": "topic", "target_id": "grassland",
+        "action_date": "2026-12-29", "note": "已重算并复核"})
+    assert r.status_code == 200
+    item = r.json()["item"]
+    assert item["status"] == "pending" and item["affected"] == ["grass-A", "grass-calc-1"]
+
+    listed = client.get("/api/content-corrections?pending=1").json()
+    assert listed["pending"] == 1 and listed["items"][0]["id"] == item["id"]
+
+    ack = client.post(f"/api/content-corrections/{item['id']}/ack")
+    assert ack.status_code == 200 and ack.json()["item"]["status"] == "notified"
+    assert client.get("/api/content-corrections?pending=1").json()["pending"] == 0
+    assert client.post("/api/content-corrections/999999/ack").status_code == 404
+    assert client.post("/api/content-corrections", json={
+        "old_conclusion": "", "new_basis": "x"}).status_code == 400
+
+
+def test_grade_api_writes_session_round(client, monkeypatch):
+    """批改入口带会话标识与轮次时，结果直接写回该轮（无需再调 /score）。"""
+    from app import ai
+
+    payload = {
+        "content": 80, "logic": 80, "express": 80,
+        "summary": "结构清楚", "highlights": ["分点清晰"],
+        "problems": ["缺少反馈时间"], "suggestions": ["补上可兑现的反馈时间"],
+        "model_answer": "示范作答",
+    }
+
+    async def fake(messages, temperature=0.3):
+        yield "delta", json.dumps(payload, ensure_ascii=False)
+
+    monkeypatch.setattr(ai, "stream_chat_with_temp", fake)
+
+    st = client.post("/api/interview/session",
+                     json={"scenario": "gk_general"}).json()
+    sid = st["session"]["sid"]
+    r = client.post(f"/api/interview/session/{sid}/answer", json={
+        "round_no": 0, "answer": "今晚先要数据，再选条件相近的试点对照。",
+        "submit_key": "t1"})
+    assert r.status_code == 200
+    g = client.post("/api/interview/grade", json={
+        "category": "综合分析", "question": st["current"]["question"],
+        "answer": "今晚先要数据，再选条件相近的试点对照。",
+        "sid": sid, "round_no": 0, "kind": "answer", "attempt": 1})
+    assert g.status_code == 200 and '"type": "result"' in g.text
+    got = client.get(f"/api/interview/session/{sid}").json()
+    assert got["rounds"][0]["grade_status"] == "graded"
+    assert got["rounds"][0]["total_score"] == 80.0
+    assert got["rounds"][0]["comment"] == "结构清楚"
+
+    # 降级接口：点评失败时给出预置追问与自评清单
+    h = client.get(f"/api/interview/session/{sid}/hints").json()
+    assert h["ok"] and h["self_check"] and h["preset_followups"]

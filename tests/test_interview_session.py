@@ -182,3 +182,107 @@ def test_aggregate_without_scores(temp_db):
     scores = st["report"]["scores"]
     assert scores["rounds"] == 3 and scores["graded"] == 0
     assert scores["avg_total"] is None
+
+
+def test_enforcement_branches_follow_report():
+    """情境二：直接下结论→问证据；未提职责→问交接；已提职责→再核材料。"""
+    conclusion = interview_session.next_question(
+        "gk_enforcement", 0, "我看了照片，确认设备被替换了，企业必须马上处理。")
+    assert conclusion["branch_id"] == "b1_conclusion"
+    assert "证据" in conclusion["question"]
+
+    no_duty = interview_session.next_question(
+        "gk_enforcement", 0, "我先记录群众反映的情况，了解清楚再处理。")
+    assert no_duty["branch_id"] == "b1_transfer"
+    assert "交接" in no_duty["question"]
+
+    with_duty = interview_session.next_question(
+        "gk_enforcement", 0, "我会登记线索并核对职责，按程序核查。")
+    assert with_duty["branch_id"] == "b1_evidence"
+    assert "材料" in with_duty["question"]
+
+
+def test_quote_missing_falls_back_to_general():
+    """回答命中关键词但定位不到可核原句 → 回落通用分支。"""
+    # “数 据” 去掉空白后命中「数据」关键词，但原句里找不到连续「数据」
+    nxt = interview_session.next_question(
+        "gk_general", 0, "今晚先向两个区要报修量和停水时长的数 据，再决定。")
+    assert nxt["source"] == "general"
+    assert nxt["branch_id"] == ""
+    assert nxt["quote"] == ""
+    assert nxt["question"]
+
+
+def test_version_archive_replays_old_session(temp_db, monkeypatch):
+    """内容更新后：新会话用新版本，旧会话继续练习仍用原会话版本。"""
+    import copy
+    old = interview_flow.start("gk_general")
+    old_sid = old["session"]["sid"]
+    old_question = old["scenario"]["question"]
+
+    cur = interview_session._SCENARIO_MAP["gk_general"]
+    new = copy.deepcopy(cur)
+    new["question"] = "新版本首问：请说明你的准备步骤。"
+    new["branches"]["1"] = [{
+        "id": "new_branch", "kind": "missing_action",
+        "when": {"all_missing": [["新词"]]}, "ask": "新版本追问一",
+        "reason": "新版本依据", "focus": ["新"],
+    }]
+    monkeypatch.setitem(interview_session._SCENARIO_MAP, "gk_general", new)
+    monkeypatch.setattr(
+        interview_session, "SCENARIOS",
+        [new if s["id"] == "gk_general" else s for s in interview_session.SCENARIOS])
+    monkeypatch.setattr(interview_session, "SCENARIO_VERSION", 2)
+
+    fresh = interview_flow.start("gk_general")
+    assert fresh["session"]["scenario_version"] == 2
+    assert fresh["scenario"]["question"] == "新版本首问：请说明你的准备步骤。"
+    assert fresh["rounds"][0]["question"].startswith("新版本首问")
+
+    # 旧会话继续：公开情境与下一轮追问都来自 v1 存档
+    nxt = interview_flow.answer(old_sid, 0, "我先了解一下情况，回去向领导汇报，再加大调研力度。")
+    assert nxt["scenario"]["question"] == old_question
+    assert nxt["scenario"]["scenario_version"] == 1
+    assert nxt["current"]["question"] == "今晚最先向谁要哪两项数据？"
+    assert nxt["current"]["branch_id"] == "b1_data_missing"
+
+
+def test_retell_scoring_and_report(temp_db):
+    """重说单独评分并列入修订表现，不覆盖首次三轮均值。"""
+    st = interview_flow.start("nm_coordination")
+    sid = st["session"]["sid"]
+    for i in range(3):
+        st = interview_flow.answer(sid, i, GENERIC)
+    for i, (c, lg, e) in enumerate([(70, 80, 90), (80, 80, 80), (90, 80, 70)]):
+        st = interview_flow.score(sid, i, c, lg, e)
+    st = interview_flow.retell(sid, 0, "我先登记地址，马上联系车队，半小时内把联系结果回复您。")
+    assert st["round"]["total_score"] is None
+    st = interview_flow.score(sid, 0, 90, 90, 80, kind="retell", attempt=1)
+    assert st["round"]["total_score"] == 87.0
+    scores = st["report"]["scores"]
+    assert scores["avg_total"] == 80.0           # 首次成绩不变
+    assert scores["retell_graded"] == 1
+    assert scores["retell_avg_total"] == 87.0
+    assert scores["retells"][0]["round_no"] == 0
+    assert scores["retells"][0]["graded"] is True
+    assert st["report"]["retells"]
+
+
+def test_hints_for_degrade(temp_db):
+    """点评失败降级：返回预置追问与自评清单，但不提前泄露参考要点。"""
+    st = interview_flow.start("gk_enforcement")
+    h = interview_flow.hints(st["session"]["sid"])
+    assert h["ok"] and h["self_check"]
+    assert len(h["preset_followups"]) >= 4
+    assert "reference" not in h
+
+
+def test_timing_fields_saved(temp_db):
+    """计时：think_ms / answer_ms 随本轮保存并返回。"""
+    st = interview_flow.start("gk_general")
+    sid = st["session"]["sid"]
+    st = interview_flow.answer(sid, 0, GENERIC, think_ms=1500, answer_ms=42000)
+    assert st["round"]["think_ms"] == 1500
+    assert st["round"]["answer_ms"] == 42000
+    got = interview_flow.get(sid)
+    assert got["rounds"][0]["answer_ms"] == 42000

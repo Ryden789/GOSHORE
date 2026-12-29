@@ -409,7 +409,7 @@ SCHEMA = SHARED_SCHEMA + PERSONAL_SCHEMA
 _QID_OF_DOC = "(SELECT qid FROM documents WHERE id=?)"
 
 # 当前 schema 版本号（每次新增迁移步骤时 +1）
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 # ---------------- 桌面端「题库 / 个人库」拆分模式 ----------------
@@ -739,7 +739,7 @@ def snapshot_to(dest: Path | str) -> None:
 
 # 个人库最新 schema 版本，必须与 `_migrate()` 最后一步写入的值一致
 # （tests/test_personal_db_init.py::test_schema_version_constant_matches_migrate 守住）。
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 _personal_init_locks: dict[str, threading.Lock] = {}
 _personal_init_guard = threading.Lock()
@@ -1672,6 +1672,14 @@ def _migrate(conn: sqlite3.Connection) -> None:
         _ensure_interview_session_tables(conn)
         conn.execute(
             "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','18')"
+        )
+        conn.commit()
+
+    if v < 19:
+        # v19: EXAM-P2-001 补全——轮次计时列（think_ms/answer_ms）与内容纠错记录表。
+        _ensure_interview_session_tables(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','19')"
         )
         conn.commit()
 
@@ -7265,6 +7273,8 @@ def _ensure_interview_session_tables(conn: sqlite3.Connection) -> None:
             comment TEXT NOT NULL DEFAULT '',
             retell_of INTEGER NOT NULL DEFAULT 0,
             change_json TEXT NOT NULL DEFAULT '{}',
+            think_ms INTEGER NOT NULL DEFAULT 0,
+            answer_ms INTEGER NOT NULL DEFAULT 0,
             created_at REAL DEFAULT 0,
             updated_at REAL DEFAULT 0,
             UNIQUE(sid, round_no, kind, attempt))"""
@@ -7273,12 +7283,33 @@ def _ensure_interview_session_tables(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_iv_round_sid"
         " ON interview_rounds(sid, round_no, attempt)"
     )
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(interview_rounds)")]
+    if "think_ms" not in cols:
+        conn.execute(
+            "ALTER TABLE interview_rounds ADD COLUMN think_ms INTEGER DEFAULT 0")
+    if "answer_ms" not in cols:
+        conn.execute(
+            "ALTER TABLE interview_rounds ADD COLUMN answer_ms INTEGER DEFAULT 0")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS exam_config_versions(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             note TEXT NOT NULL DEFAULT '',
             payload_json TEXT NOT NULL DEFAULT '{}',
             created_at REAL DEFAULT 0)"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS content_corrections(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            target_type TEXT NOT NULL DEFAULT '',
+            target_id TEXT NOT NULL DEFAULT '',
+            old_conclusion TEXT NOT NULL DEFAULT '',
+            new_basis TEXT NOT NULL DEFAULT '',
+            affected_json TEXT NOT NULL DEFAULT '[]',
+            action_date TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            note TEXT NOT NULL DEFAULT '',
+            created_at REAL DEFAULT 0,
+            notified_at REAL DEFAULT 0)"""
     )
 
 
@@ -7383,7 +7414,8 @@ def save_interview_round(sid: str, round_no: int, question: str,
                          disclosed: list | None = None, answer: str = "",
                          submit_key: str = "", kind: str = "answer",
                          attempt: int = 1, retell_of: int = 0,
-                         change: dict | None = None) -> dict:
+                         change: dict | None = None, think_ms: int = 0,
+                         answer_ms: int = 0) -> dict:
     """写入一轮作答；同 (sid, round_no, kind, attempt) 或同 submit_key 只保留一次。"""
     conn = connect()
     _ensure_interview_seed(conn)
@@ -7403,8 +7435,10 @@ def save_interview_round(sid: str, round_no: int, question: str,
         # 追问问题可能已预写入（answer 为空）；此时只补回答，不重复建行
         if answer and not existing["answer"]:
             conn.execute(
-                "UPDATE interview_rounds SET answer=?, submit_key=?, updated_at=?"
-                " WHERE id=?", (answer[:8000], submit_key, now, existing["id"]))
+                "UPDATE interview_rounds SET answer=?, submit_key=?, think_ms=?,"
+                " answer_ms=?, updated_at=? WHERE id=?",
+                (answer[:8000], submit_key, int(think_ms or 0),
+                 int(answer_ms or 0), now, existing["id"]))
             conn.execute("UPDATE interview_sessions SET updated_at=? WHERE sid=?",
                          (now, sid))
             conn.commit()
@@ -7417,14 +7451,16 @@ def save_interview_round(sid: str, round_no: int, question: str,
     conn.execute(
         "INSERT OR IGNORE INTO interview_rounds(sid,round_no,kind,attempt,question,"
         "question_source,branch_id,trigger_reason,focus_json,disclosed_json,answer,"
-        "submit_key,grade_status,retell_of,change_json,created_at,updated_at)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)",
+        "submit_key,grade_status,retell_of,change_json,think_ms,answer_ms,"
+        "created_at,updated_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
         (sid, int(round_no), kind, int(attempt), question[:1500],
          question_source, branch_id, trigger_reason,
          json.dumps(list(focus or []), ensure_ascii=False),
          json.dumps(list(disclosed or []), ensure_ascii=False),
          answer[:8000], submit_key, int(retell_of or 0),
-         json.dumps(change or {}, ensure_ascii=False), now, now))
+         json.dumps(change or {}, ensure_ascii=False), int(think_ms or 0),
+         int(answer_ms or 0), now, now))
     conn.execute("UPDATE interview_sessions SET updated_at=? WHERE sid=?",
                  (now, sid))
     conn.commit()
@@ -7517,6 +7553,69 @@ def get_exam_config_version(vid: int) -> dict | None:
     it = dict(row)
     it["payload"] = json.loads(it.pop("payload_json") or "{}")
     return it
+
+
+# ---------------- 内容纠错记录（EXAM-P2-001 补全） ----------------
+
+def _cc_public(row: sqlite3.Row | dict) -> dict:
+    it = dict(row)
+    try:
+        it["affected"] = json.loads(it.pop("affected_json", "[]") or "[]")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        it["affected"] = []
+    return it
+
+
+def add_content_correction(old_conclusion: str, new_basis: str,
+                           affected: list | None = None, target_type: str = "",
+                           target_id: str = "", action_date: str = "",
+                           note: str = "") -> dict:
+    """登记一条纠错：旧结论、新依据、影响题目/专题、处理日期；未提醒前计入待办。"""
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    cur = conn.execute(
+        "INSERT INTO content_corrections(target_type,target_id,old_conclusion,"
+        "new_basis,affected_json,action_date,status,note,created_at,notified_at)"
+        " VALUES(?,?,?,?,?,?,'pending',?,?,0)",
+        (str(target_type or "")[:40], str(target_id or "")[:80],
+         str(old_conclusion or "")[:1000], str(new_basis or "")[:1000],
+         json.dumps(list(affected or []), ensure_ascii=False),
+         str(action_date or "")[:20], str(note or "")[:500], time.time()))
+    conn.commit()
+    row = conn.execute("SELECT * FROM content_corrections WHERE id=?",
+                       (cur.lastrowid,)).fetchone()
+    conn.close()
+    return _cc_public(row)
+
+
+def list_content_corrections(limit: int = 50, pending_only: bool = False) -> dict:
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    sql = "SELECT * FROM content_corrections"
+    if pending_only:
+        sql += " WHERE status='pending'"
+    sql += " ORDER BY id DESC LIMIT ?"
+    rows = conn.execute(sql, (max(1, min(200, limit)),)).fetchall()
+    pending = conn.execute(
+        "SELECT COUNT(*) n FROM content_corrections WHERE status='pending'"
+    ).fetchone()
+    conn.close()
+    return {"items": [_cc_public(r) for r in rows],
+            "pending": pending["n"] if pending else 0}
+
+
+def ack_content_correction(cid: int) -> dict | None:
+    conn = connect()
+    _ensure_interview_session_tables(conn)
+    now = time.time()
+    conn.execute(
+        "UPDATE content_corrections SET status='notified', notified_at=?"
+        " WHERE id=?", (now, int(cid)))
+    conn.commit()
+    row = conn.execute("SELECT * FROM content_corrections WHERE id=?",
+                       (int(cid),)).fetchone()
+    conn.close()
+    return _cc_public(row) if row else None
 
 
 # ---------------- 真题套卷 ----------------

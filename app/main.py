@@ -2337,6 +2337,45 @@ def api_exam_year_preview(target: str = "", paper: str = "", year: str = ""):
     return exam_targets.paper_preview(target or "guokao", paper, year)
 
 
+@app.get("/api/exam-year-diff")
+def api_exam_year_diff(target: str = "", old: str = "", new: str = ""):
+    """年度变更对照：公告更新先制表对照变更项（EXAM-P2-001 §5.2）。"""
+    return exam_targets.year_diff(target or "guokao", old, new)
+
+
+class ContentCorrectionIn(BaseModel):
+    old_conclusion: str
+    new_basis: str
+    affected: list[str] = []
+    target_type: str = ""
+    target_id: str = ""
+    action_date: str = ""
+    note: str = ""
+
+
+@app.get("/api/content-corrections")
+def api_content_corrections(pending: int = 0, limit: int = 50):
+    """纠错记录：旧结论、新依据、影响题目、处理日期与提醒状态。"""
+    return db.list_content_corrections(limit=limit, pending_only=bool(pending))
+
+
+@app.post("/api/content-corrections")
+def api_content_corrections_add(b: ContentCorrectionIn):
+    if not b.old_conclusion.strip() or not b.new_basis.strip():
+        raise HTTPException(400, "旧结论与新依据均不能为空")
+    return {"ok": True, "item": db.add_content_correction(
+        b.old_conclusion, b.new_basis, b.affected, b.target_type,
+        b.target_id, b.action_date, b.note)}
+
+
+@app.post("/api/content-corrections/{cid}/ack")
+def api_content_corrections_ack(cid: int):
+    item = db.ack_content_correction(cid)
+    if not item:
+        raise HTTPException(404, "纠错记录不存在")
+    return {"ok": True, "item": item}
+
+
 class ExamConfigVersionIn(BaseModel):
     note: str = ""
     restore: int = 0
@@ -3345,6 +3384,11 @@ class InterviewGradeIn(BaseModel):
     answer: str
     think_ms: int = 0
     answer_ms: int = 0
+    # EXAM-P2-001：可选会话标识与轮次；带上时点评结果直接写回该轮
+    sid: str = ""
+    round_no: int = -1
+    kind: str = "answer"
+    attempt: int = 1
 
 
 @app.get("/api/interview/questions")
@@ -3412,6 +3456,15 @@ async def api_interview_grade(b: InterviewGradeIn):
             gid = db.save_interview_log(
                 b.qid, category, b.answer, parsed["content"], parsed["logic"],
                 parsed["express"], md_text, b.think_ms, b.answer_ms)
+            if b.sid and b.round_no >= 0:
+                try:
+                    db.score_interview_round(
+                        b.sid, int(b.round_no), parsed["content"],
+                        parsed["logic"], parsed["express"],
+                        parsed.get("summary", ""), kind=b.kind or "answer",
+                        attempt=int(b.attempt or 1))
+                except Exception:      # 会话写入失败不影响点评返回
+                    pass
             yield _sse({"type": "result", "data": parsed})
             yield _sse({"type": "saved", "text": str(gid)})
         elif raw:
@@ -3490,7 +3543,14 @@ def api_interview_session_get(sid: str):
 
 @app.post("/api/interview/session/{sid}/answer")
 def api_interview_session_answer(sid: str, b: InterviewAnswerIn):
-    return _iv_call(interview_flow.answer, sid, b.round_no, b.answer, b.submit_key)
+    return _iv_call(interview_flow.answer, sid, b.round_no, b.answer,
+                    b.submit_key, b.think_ms, b.answer_ms)
+
+
+@app.get("/api/interview/session/{sid}/hints")
+def api_interview_session_hints(sid: str):
+    """点评失败时的降级内容：预置追问与自评清单。"""
+    return _iv_call(interview_flow.hints, sid)
 
 
 @app.post("/api/interview/session/{sid}/score")

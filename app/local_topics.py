@@ -115,6 +115,8 @@ def _validate_topic(topic: dict) -> None:
     _check_text(source.get("title"), f"{tid} source.title")
     if source.get("source_type") != _SOURCE_TYPE:
         raise LocalTopicError(f"{tid} source_type 必须是 {_SOURCE_TYPE}")
+    # EXAM-P2-001 §5.1：地方专题须登记授权范围（出处、核查日期已有）
+    _check_text(source.get("authorization"), f"{tid} source.authorization")
     material = topic.get("material")
     if not isinstance(material, dict):
         raise LocalTopicError(f"{tid} 缺 material")

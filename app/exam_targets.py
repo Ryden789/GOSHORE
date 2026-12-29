@@ -670,11 +670,32 @@ PAPER_CATALOG: dict[str, dict] = {
 
 REGION_NOTE = "国考内蒙古考区与驻内蒙古职位仍按国考规则选卷；区考行测按年度共享、申论按机关层级"
 
+# 招录规则登记（招录机关、职位类别、适用范围；年度与来源在 YEAR_REGISTRY 中逐年度登记）
+RULE_INFO: dict[str, dict] = {
+    "guokao": {
+        "agency": "国家公务员局",
+        "position_types": ["中央机关及其省级直属机构综合管理类",
+                           "市（地）级及以下直属机构综合管理类", "行政执法类"],
+        "scope": "国考公共科目（行测、申论）；驻内蒙古职位与内蒙古考区按国考规则选卷",
+    },
+    "neimenggu": {
+        "agency": "内蒙古自治区公务员局",
+        "position_types": ["盟市以上机关", "旗县以下机关"],
+        "scope": "区考行测按年度共享，申论按机关层级分卷",
+    },
+    "shiye_c": {
+        "agency": "内蒙古自治区人力资源和社会保障厅",
+        "position_types": ["事业单位 C 类"],
+        "scope": "职业能力倾向测验（C 类）",
+    },
+}
+
 
 def year_status(target: str, year: str) -> dict:
     """查询某个目标年度的登记状态（未登记时为待核）。"""
     t = TARGETS.get(target or "")
     y = str(year or "").strip()
+    rule_info = dict(RULE_INFO.get(target) or {})
     rec = YEAR_REGISTRY.get((target, y))
     if rec:
         out = {
@@ -689,8 +710,17 @@ def year_status(target: str, year: str) -> dict:
             "checked_at": rec.get("checked_at") or "",
             "note": rec.get("note") or "",
         }
+        out["agency"] = rule_info.get("agency", "")
+        out["rule"] = {
+            "agency": rule_info.get("agency", ""),
+            "year": y,
+            "position_types": list(rule_info.get("position_types") or []),
+            "scope": rule_info.get("scope", ""),
+            "source": out["source"],
+            "checked_at": out["checked_at"],
+        }
         return out
-    return {
+    out = {
         "target": target, "year": y,
         "status": "pending", "status_label": YEAR_STATUS_LABELS["pending"],
         "verified": False, "confirmed": [],
@@ -699,6 +729,46 @@ def year_status(target: str, year: str) -> dict:
         "source": (t or {}).get("rule_source") or "",
         "checked_at": "",
         "note": "该年度尚未登记，规则与题量待核对",
+    }
+    out["agency"] = rule_info.get("agency", "")
+    out["rule"] = {
+        "agency": rule_info.get("agency", ""), "year": y,
+        "position_types": list(rule_info.get("position_types") or []),
+        "scope": rule_info.get("scope", ""), "source": out["source"],
+        "checked_at": "",
+    }
+    return out
+
+
+def year_diff(target: str, old_year: str, new_year: str) -> dict:
+    """年度变更对照表：把两个年度的登记项逐项对比，公告更新先看变更项。"""
+    a = year_status(target, old_year)
+    b = year_status(target, new_year)
+    fields = [
+        ("status_label", "核对状态"),
+        ("confirmed", "已确认项"),
+        ("unverified_fields", "待核字段"),
+        ("sample_year", "实际样本年"),
+        ("source", "核对来源"),
+        ("checked_at", "核对日期"),
+        ("note", "备注"),
+    ]
+    items = []
+    for key, label in fields:
+        before, after = a.get(key), b.get(key)
+        items.append({"field": key, "label": label, "before": before,
+                      "after": after, "changed": before != after})
+    ra, rb = a.get("rule") or {}, b.get("rule") or {}
+    for key, label in (("agency", "招录机关"), ("position_types", "职位类别"),
+                       ("scope", "适用范围")):
+        before, after = ra.get(key), rb.get(key)
+        items.append({"field": f"rule.{key}", "label": label, "before": before,
+                      "after": after, "changed": before != after})
+    return {
+        "target": target, "old": old_year, "new": new_year,
+        "old_status": a.get("status_label"), "new_status": b.get("status_label"),
+        "items": items,
+        "changed_count": sum(1 for x in items if x["changed"]),
     }
 
 

@@ -1052,12 +1052,18 @@ class _Handler(BaseHTTPRequestHandler):
             elif path == "/api/interview/sessions":
                 self._json(db.list_interview_sessions())
             elif path.startswith("/api/interview/session/"):
-                sid = path[len("/api/interview/session/"):].strip("/")
-                if not sid:
+                rest = path[len("/api/interview/session/"):].strip("/")
+                if rest.endswith("/hints"):
+                    sid = rest[:-len("/hints")].strip("/")
+                    try:
+                        self._json(interview_flow.hints(sid))
+                    except interview_flow.FlowError as e:
+                        self._err(e.status, str(e))
+                elif not rest or "/" in rest:
                     self._err(404)
                 else:
                     try:
-                        self._json(interview_flow.get(sid))
+                        self._json(interview_flow.get(rest))
                     except interview_flow.FlowError as e:
                         self._err(e.status, str(e))
             elif path == "/api/topics/sample-check":
@@ -1074,6 +1080,13 @@ class _Handler(BaseHTTPRequestHandler):
                     q("target") or "guokao", q("paper"), q("year")))
             elif path == "/api/exam-config/versions":
                 self._json({"items": db.list_exam_config_versions()})
+            elif path == "/api/exam-year-diff":
+                self._json(exam_targets.year_diff(
+                    q("target") or "guokao", q("old"), q("new")))
+            elif path == "/api/content-corrections":
+                self._json(db.list_content_corrections(
+                    limit=int(q("limit") or 50),
+                    pending_only=q("pending") in ("1", "true", "True")))
             elif path == "/api/interview/questions":
                 self._json({
                     "items": db.list_interview_questions(q("category")),
@@ -1716,7 +1729,9 @@ class _Handler(BaseHTTPRequestHandler):
                         out = interview_flow.answer(
                             sid, int(b.get("round_no") or 0),
                             str(b.get("answer") or ""),
-                            str(b.get("submit_key") or ""))
+                            str(b.get("submit_key") or ""),
+                            int(b.get("think_ms") or 0),
+                            int(b.get("answer_ms") or 0))
                     elif action == "score":
                         out = interview_flow.score(
                             sid, int(b.get("round_no") or 0),
@@ -1736,6 +1751,31 @@ class _Handler(BaseHTTPRequestHandler):
                     self._json(out)
                 except interview_flow.FlowError as e:
                     self._err(e.status, str(e))
+            elif path == "/api/content-corrections":
+                if not str(b.get("old_conclusion") or "").strip() or \
+                        not str(b.get("new_basis") or "").strip():
+                    self._err(400, "旧结论与新依据均不能为空")
+                else:
+                    self._json({"ok": True, "item": db.add_content_correction(
+                        str(b.get("old_conclusion") or ""),
+                        str(b.get("new_basis") or ""),
+                        b.get("affected") or [],
+                        str(b.get("target_type") or ""),
+                        str(b.get("target_id") or ""),
+                        str(b.get("action_date") or ""),
+                        str(b.get("note") or ""))})
+            elif path.startswith("/api/content-corrections/") and \
+                    path.endswith("/ack"):
+                try:
+                    cid = int(path[len("/api/content-corrections/"):-4])
+                except ValueError:
+                    self._err(404)
+                else:
+                    item = db.ack_content_correction(cid)
+                    if not item:
+                        self._err(404, "纠错记录不存在")
+                    else:
+                        self._json({"ok": True, "item": item})
             elif path == "/api/interview/grade":
                 self._interview_grade(b)
             elif path == "/api/topics/drafts":
@@ -2250,6 +2290,20 @@ class _Handler(BaseHTTPRequestHandler):
                         qid, category, answer, parsed["content"], parsed["logic"],
                         parsed["express"], md_text,
                         int(b.get("think_ms") or 0), int(b.get("answer_ms") or 0))
+                    sid = str(b.get("sid") or "")
+                    try:
+                        rno = int(b.get("round_no", -1))
+                    except (TypeError, ValueError):
+                        rno = -1
+                    if sid and rno >= 0:
+                        try:
+                            db.score_interview_round(
+                                sid, rno, parsed["content"], parsed["logic"],
+                                parsed["express"], parsed.get("summary", ""),
+                                kind=str(b.get("kind") or "answer"),
+                                attempt=int(b.get("attempt") or 1))
+                        except Exception:
+                            pass
                 yield "result", {"data": parsed}
                 yield "saved", str(gid)
             elif raw:

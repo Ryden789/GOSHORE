@@ -34,12 +34,14 @@ def _round_public(r: dict) -> dict:
         "total_score": r.get("total_score"),
         "grade_status": r.get("grade_status"), "comment": r.get("comment"),
         "retell_of": r.get("retell_of"), "change": r.get("change") or {},
+        "think_ms": r.get("think_ms") or 0, "answer_ms": r.get("answer_ms") or 0,
     }
 
 
 def state(sess: dict) -> dict:
     """会话状态：已答轮次、当前追问、恢复位置与结束报告。"""
-    sc = interview_session.public_scenario(sess.get("scenario", "")) or {}
+    sc = interview_session.public_scenario(
+        sess.get("scenario", ""), sess.get("scenario_version")) or {}
     answers = [r for r in sess["rounds"] if r.get("kind") == "answer"]
     answered = [r for r in answers if (r.get("answer") or "").strip()]
     current = None
@@ -55,7 +57,8 @@ def state(sess: dict) -> dict:
             }
     report = None
     if sess.get("status") == "finished":
-        report = interview_session.report(sess["scenario"], sess["rounds"])
+        report = interview_session.report(
+            sess["scenario"], sess["rounds"], sess.get("scenario_version"))
     return {
         "ok": True,
         "session": {
@@ -98,7 +101,8 @@ def get(sid: str) -> dict:
 def _next_persist(sid: str, round_no: int, answer: str, facts: list) -> dict:
     """计算并落库下一轮追问；已存在则复用原问题（保证恢复一致）。"""
     sess = db.get_interview_session(sid)
-    nxt = interview_session.next_question(sess["scenario"], round_no, answer)
+    nxt = interview_session.next_question(
+        sess["scenario"], round_no, answer, sess.get("scenario_version"))
     if not nxt.get("ok") or nxt.get("finished"):
         return nxt
     existing = [r for r in sess["rounds"]
@@ -135,7 +139,8 @@ def _next_from_rows(sess: dict, round_no: int) -> dict:
     }
 
 
-def answer(sid: str, round_no: int, text: str, submit_key: str = "") -> dict:
+def answer(sid: str, round_no: int, text: str, submit_key: str = "",
+           think_ms: int = 0, answer_ms: int = 0) -> dict:
     sess = db.get_interview_session(sid)
     if not sess:
         raise FlowError("会话不存在", 404)
@@ -161,8 +166,10 @@ def answer(sid: str, round_no: int, text: str, submit_key: str = "") -> dict:
         question_source=cur[0]["question_source"],
         branch_id=cur[0]["branch_id"], trigger_reason=cur[0]["trigger_reason"],
         focus=cur[0]["focus"], disclosed=cur[0]["disclosed"],
-        answer=text.strip(), submit_key=submit_key)
-    scen = interview_session.get_scenario(sess["scenario"]) or {}
+        answer=text.strip(), submit_key=submit_key,
+        think_ms=think_ms, answer_ms=answer_ms)
+    scen = interview_session.get_scenario(
+        sess["scenario"], sess.get("scenario_version")) or {}
     nxt = _next_persist(sid, int(round_no), text.strip(),
                         scen.get("facts") or [])
     if nxt.get("ok") and nxt.get("finished"):
@@ -226,3 +233,14 @@ def finish(sid: str) -> dict:
 
 def sessions() -> dict:
     return db.list_interview_sessions()
+
+
+def hints(sid: str) -> dict:
+    """点评失败降级：返回该会话版本下的预置追问与自评清单。"""
+    sess = db.get_interview_session(sid)
+    if not sess:
+        raise FlowError("会话不存在", 404)
+    out = interview_session.hints(
+        sess["scenario"], sess.get("scenario_version"))
+    out["sid"] = sid
+    return out

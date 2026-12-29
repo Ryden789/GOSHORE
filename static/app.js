@@ -2304,6 +2304,10 @@ async function renderPaper(auto = "") {
             <button class="btn tpl-btn" data-tpl="shiye_c">事业单位C类 · 100题/90分钟</button>
           </div>
           <div id="tplMsg" role="status" aria-live="polite" style="font-size:calc(13px * var(--fs));color:var(--amber);margin-top:6px"></div>
+          <div class="cfg-inline" style="margin-top:6px">
+            <button class="btn btn-sm" id="yearDiffBtn" type="button">年度变更对照（当前年度 vs 上一年度）</button>
+            <span id="yearDiffMsg" style="font-size:calc(12.5px * var(--fs));color:var(--ink-3)"></span>
+          </div>
         </div>
       </div>
     </div>
@@ -2753,6 +2757,27 @@ async function renderPaper(auto = "") {
     });
   };
   renderTemplateButtons();
+
+  // 年度变更对照：公告更新先制表对照变更项（EXAM-P2-001 §5.2）
+  const ydb = $("#yearDiffBtn");
+  if (ydb) ydb.onclick = async () => {
+    const msg = $("#yearDiffMsg");
+    const tid = (targetCurrent && targetCurrent.primary) || "guokao";
+    const tmap = Object.fromEntries((targetCatalog && targetCatalog.targets || []).map(t => [t.id, t]));
+    const t = tmap[tid] || {};
+    const ny = ((targetCurrent && targetCurrent.years) || {})[tid] || t.rule_year || "2026";
+    const oy = String(Math.max(1900, Number(ny) - 1));
+    try {
+      const r = await api(`/api/exam-year-diff?target=${encodeURIComponent(tid)}&old=${encodeURIComponent(oy)}&new=${encodeURIComponent(ny)}`);
+      const ch = (r.items || []).filter(x => x.changed);
+      const fmt = v => Array.isArray(v) ? (v.length ? v.join("、") : "无") : (v === "" || v == null ? "—" : String(v));
+      if (msg) msg.textContent = `${tid} ${oy}→${ny}：` + (ch.length
+        ? ch.map(x => `${x.label} ${fmt(x.before)}→${fmt(x.after)}`).join("；")
+        : "无登记变更项");
+    } catch (e) {
+      if (msg) msg.textContent = "对照加载失败：" + e.message;
+    }
+  };
 
   // 模块联动 + 考点组合搜索（输入即过滤，支持按考点名或所属模块搜）
   // 数据特点：后端按细分考点拆行（10588 条），如"定义判断 / 单定义-要素对应（选非题）"。
@@ -4567,6 +4592,7 @@ async function renderSettings() {
       <button class="si-btn" type="button" data-sec="sec-look">外观</button>
       <button class="si-btn" type="button" data-sec="sec-sync">同步</button>
       <button class="si-btn" type="button" data-sec="sec-export">导出</button>
+      <button class="si-btn" type="button" data-sec="sec-fix">纠错提醒</button>
       <button class="si-btn" type="button" data-sec="sec-danger">数据清空</button>
     </div>
     <div class="panel rise rise-1" id="sec-ai">
@@ -4740,6 +4766,11 @@ async function renderSettings() {
         <button class="btn danger-btn-solid" data-scope="all">恢复全部默认</button>
       </div>
       <div class="status-msg" role="status" aria-live="polite" id="dangerMsg"></div>
+    </div>
+    <div class="panel rise rise-6" id="sec-fix">
+      <h3 style="margin:0 0 10px">内容纠错与提醒 <span class="save-tag now">即时生效</span></h3>
+      <p class="hint" style="margin:0 0 8px">内容包修订后登记旧结论、新依据、影响题目与处理日期；未提醒的条目会在此提示，确认后标记已提醒。</p>
+      <div id="ccList" class="hint">加载中…</div>
     </div>`;
 
   // G7 数据清空：先弹「勾选确认」对话框，再带 confirm=true 调接口
@@ -4777,6 +4808,34 @@ async function renderSettings() {
     const t = document.getElementById(b.dataset.sec);
     if (t) t.scrollIntoView({ behavior: "smooth", block: "start" });
   });
+
+  // EXAM-P2-001：内容纠错记录与提醒（§5.1）
+  const drawCorrections = async () => {
+    const box = $("#ccList");
+    if (!box) return;
+    try {
+      const r = await api("/api/content-corrections?limit=20");
+      const items = r.items || [];
+      if (!items.length) {
+        box.innerHTML = "暂无纠错记录。";
+        return;
+      }
+      box.innerHTML = items.map(x => `<div style="padding:6px 0;border-top:1px dashed var(--line)">
+        <span class="tag">${x.status === "pending" ? "待提醒" : "已提醒"}</span>
+        <b style="margin-left:6px">${esc(x.target_type || "内容")} ${esc(x.target_id || "")}</b>
+        ${x.action_date ? `<span style="color:var(--ink-3);margin-left:6px">${esc(x.action_date)}</span>` : ""}
+        <div>旧结论：${esc(x.old_conclusion)}</div>
+        <div>新依据：${esc(x.new_basis)}</div>
+        ${(x.affected || []).length ? `<div>影响：${x.affected.map(esc).join("、")}</div>` : ""}
+        ${x.status === "pending" ? `<button class="btn btn-sm cc-ack" data-id="${x.id}" style="margin-top:4px">标记已提醒</button>` : ""}
+      </div>`).join("");
+      $$("#ccList .cc-ack").forEach(b => b.onclick = async () => {
+        try { await api(`/api/content-corrections/${b.dataset.id}/ack`, {}); drawCorrections(); }
+        catch (e) { toast("标记失败：" + e.message); }
+      });
+    } catch (e) { box.textContent = "纠错记录加载失败：" + e.message; }
+  };
+  drawCorrections();
 
   Theme.bindPicker($("#themePick"));
   FontSize.bindPicker($("#fontPick"));
@@ -9735,6 +9794,8 @@ async function renderInterview() {
         <select id="ivScen" style="min-width:240px;padding:8px 10px;font-size:calc(13.5px * var(--fs))"></select>
         <button class="btn btn-primary" id="ivSessStart">开始练习</button>
         <button class="btn btn-sm" id="ivSessResume" hidden>继续上次</button>
+        <label style="font-size:calc(12.5px * var(--fs));color:var(--ink-2)"><input type="checkbox" id="ivTimerChk"/> 计时（练习时长）</label>
+        <span id="ivSessClock" style="font-size:calc(12.5px * var(--fs));color:var(--ink-3)">练习时长未开启</span>
       </div>
       <div id="ivSessBody"></div>
     </div>
@@ -10008,6 +10069,43 @@ async function renderInterview() {
     return r.json();
   };
   const sessTitle = id => (SCEN.find(x => x.id === id) || {}).title || id;
+  const ivTimer = { on: false, start: 0, tick: null };
+  const ivClockText = () => {
+    if (!ivTimer.on) return "练习时长未开启";
+    const sec = Math.max(0, Math.floor((Date.now() - ivTimer.start) / 1000));
+    const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+    const ss = String(sec % 60).padStart(2, "0");
+    return `练习时长 ${mm}:${ss}`;
+  };
+  const tickClock = () => {
+    const el = $("#ivSessClock");
+    if (el) el.textContent = ivClockText();
+  };
+  const setTimerOn = (on) => {
+    ivTimer.on = !!on;
+    if (ivTimer.tick) clearInterval(ivTimer.tick);
+    ivTimer.tick = null;
+    if (ivTimer.on) {
+      ivTimer.start = Date.now();
+      ivTimer.tick = setInterval(tickClock, 1000);
+    }
+    tickClock();
+  };
+  const resetRoundTimer = () => { ivTimer.start = Date.now(); tickClock(); };
+  const hintsBox = async (sid, extraHtml) => {
+    try {
+      const h = await api(`/api/interview/session/${encodeURIComponent(sid)}/hints`);
+      const pre = (h.preset_followups || []).map(x => `<li>第 ${x.round_no} 轮：${esc(x.question)}</li>`).join("");
+      const chk = (h.self_check || []).map(x => `<li>${esc(x)}</li>`).join("");
+      return `${extraHtml || ""}<div style="margin-top:8px;padding:8px 10px;background:var(--paper-2);border-radius:8px;font-size:calc(12.5px * var(--fs))">
+        <b>在线点评暂不可用，先按预置追问与自评清单自查</b>
+        <div style="margin-top:4px">预置追问：</div><ul style="margin:2px 0 0 18px">${pre}</ul>
+        <div style="margin-top:4px">自评清单：</div><ul style="margin:2px 0 0 18px">${chk}</ul>
+        <div style="margin-top:4px;color:var(--ink-3)">${esc(h.note || "")}</div></div>`;
+    } catch (e) {
+      return extraHtml || "点评未返回内容，可按自评清单自评";
+    }
+  };
 
   const drawSessList = () => {
     const box = $("#ivSessList");
@@ -10046,15 +10144,18 @@ async function renderInterview() {
           ${r.total_score != null ? `<b style="margin-left:6px">${r.total_score} 分</b>
             <span style="color:var(--ink-3);font-size:calc(12px * var(--fs))">内容 ${r.content_score} · 逻辑 ${r.logic_score} · 表达 ${r.express_score}</span>` : ""}
           <span style="float:right;color:var(--ink-3);font-size:calc(12px * var(--fs))">${
-            r.question_source === "branch" ? "分支追问" : r.question_source === "general" ? "通用追问" : "首问"}</span></div>
+            r.question_source === "branch" ? "分支追问" : r.question_source === "general" ? "通用追问" : "首问"}${
+            r.answer_ms ? ` · 用时 ${Math.round(r.answer_ms / 1000)} 秒` : ""}</span></div>
         <div style="margin-top:4px">${esc(r.question)}</div>
         ${r.trigger_reason ? `<div style="color:var(--ink-3);font-size:calc(12px * var(--fs))">追问依据：${esc(r.trigger_reason)}</div>` : ""}
         <div style="margin-top:4px;color:var(--ink-2)">${esc(r.answer || "（未作答）")}</div>
         ${r.comment ? `<div style="margin-top:4px;font-size:calc(12px * var(--fs));color:var(--ink-3)">${esc(String(r.comment).slice(0, 240))}</div>` : ""}
+        ${(r.answer || "").trim() ? `<button class="btn btn-sm iv-grade" data-round="${r.round_no}" data-kind="answer" data-attempt="1" style="margin-top:6px">${r.grade_status === "graded" ? "重新点评" : "AI 点评"}</button>` : ""}
       </div>`).join("");
     const retellHtml = retells.map(r => `
       <div style="margin-top:6px;padding:8px 10px;background:rgba(178,58,48,.04);border-left:3px solid var(--cinnabar);font-size:calc(12.5px * var(--fs))">
-        重说 · 第 ${r.retell_of + 1} 轮<br>原句：${esc((r.change || {}).before || "")}<br>改后：${esc((r.change || {}).after || "")}
+        重说 · 第 ${r.retell_of + 1} 轮${r.total_score != null ? ` · 修订表现 ${r.total_score} 分` : ""}<br>原句：${esc((r.change || {}).before || "")}<br>改后：${esc((r.change || {}).after || "")}
+        <div><button class="btn btn-sm iv-grade" data-round="${r.round_no}" data-kind="retell" data-attempt="${r.attempt || 1}" style="margin-top:4px">${r.grade_status === "graded" ? "重新点评重说" : "点评重说"}</button></div>
       </div>`).join("");
     const cur = s.current;
     const curHtml = cur ? `
@@ -10069,8 +10170,7 @@ async function renderInterview() {
           <button class="btn btn-sm" id="ivSessGrade"${lastAnswered ? "" : " hidden"}>AI 点评上一轮</button>
           <button class="btn btn-sm" id="ivSessFinish">提前结束并看参考</button>
         </div>
-      </div>
-      <div id="ivSessOut" style="margin-top:8px"></div>` : "";
+      </div>` : "";
     const retellBox = lastAnswered ? `
       <div style="margin-top:10px">
         <div style="font-size:calc(12.5px * var(--fs));color:var(--ink-3)">重说一句（不覆盖原答，只列修订对照）</div>
@@ -10078,6 +10178,8 @@ async function renderInterview() {
         <button class="btn btn-sm" id="ivSessRetellGo" style="margin-top:6px">保存重说</button>
       </div>` : "";
     const rep = s.report;
+    const repRetells = ((rep && rep.retells) || []).map(x => `
+      <li>第 ${x.round_no + 1} 轮重说${x.graded ? `：${x.total} 分` : "：未点评"}</li>`).join("");
     const repHtml = rep ? `
       <div style="margin-top:12px;border-left:3px solid var(--indigo);padding-left:10px">
         <div><b>参考要点</b> · ${rep.rounds_done}/${rep.rounds_planned} 轮${
@@ -10085,26 +10187,31 @@ async function renderInterview() {
         <div style="margin-top:4px;line-height:1.8">${esc(rep.reference)}</div>
         <div style="margin-top:6px"><b>自评清单</b></div>
         <ul style="margin:4px 0 0 18px">${rep.self_check.map(x => `<li>${esc(x)}</li>`).join("")}</ul>
+        ${repRetells ? `<div style="margin-top:6px"><b>修订表现</b><ul style="margin:4px 0 0 18px">${repRetells}</ul></div>` : ""}
         <div style="margin-top:4px;font-size:calc(11.5px * var(--fs));color:var(--ink-3)">${esc(rep.note)}</div>
       </div>` : "";
     box.innerHTML = `
       <div style="margin-top:10px;font-size:calc(12.5px * var(--fs));color:var(--ink-3)">
         ${esc(sc.role || "")} · ${esc(sc.title || "")} · 已完成 ${s.answered}/${s.session.rounds_planned} 轮${
           s.session.status === "finished" ? " · 已结束" : ""}</div>
-      ${rows}${retellHtml}${curHtml}${retellBox}${repHtml}`;
+      ${rows}${retellHtml}${curHtml}${retellBox}${repHtml}
+      <div id="ivSessOut" style="margin-top:8px"></div>`;
     const go = $("#ivSessGo");
     if (go) go.onclick = submitRound;
     const gd = $("#ivSessGrade");
-    if (gd) gd.onclick = () => gradeRound(lastAnswered ? lastAnswered.round_no : 0);
+    if (gd) gd.onclick = () => gradeRound(lastAnswered ? lastAnswered.round_no : 0, "answer", 1);
     const fin = $("#ivSessFinish");
     if (fin) fin.onclick = finishSess;
     const rg = $("#ivSessRetellGo");
     if (rg) rg.onclick = () => retellRound(lastAnswered ? lastAnswered.round_no : 0);
+    $$("#ivSessBody .iv-grade").forEach(el => el.onclick = () =>
+      gradeRound(Number(el.dataset.round), el.dataset.kind, Number(el.dataset.attempt || 1)));
   };
 
   const loadSess = async (sid) => {
     try {
       sessState = await api("/api/interview/session/" + encodeURIComponent(sid));
+      resetRoundTimer();
       drawSess();
       sessList = (await api("/api/interview/sessions")).items || sessList;
       drawSessList();
@@ -10122,7 +10229,10 @@ async function renderInterview() {
       sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/answer`, {
         round_no: sessState.current.round_no, answer: text,
         submit_key: `u${Date.now()}`,
+        think_ms: 0,
+        answer_ms: ivTimer.on ? Math.max(0, Date.now() - ivTimer.start) : 0,
       });
+      resetRoundTimer();
       drawSess();
       sessList = (await api("/api/interview/sessions")).items || sessList;
       drawSessList();
@@ -10130,19 +10240,24 @@ async function renderInterview() {
     if (btn) btn.disabled = false;
   }
 
-  async function gradeRound(roundNo) {
+  async function gradeRound(roundNo, kind, attempt) {
     if (!sessState) return;
-    const r = (sessState.rounds || []).find(x => x.kind === "answer" && x.round_no === roundNo);
+    const kd = kind || "answer", att = attempt || 1;
+    const r = (sessState.rounds || []).find(x => x.kind === kd && x.round_no === roundNo && (x.attempt || 1) === att);
     if (!r || !(r.answer || "").trim()) return;
+    const sid = sessState.session.sid;
     const out = $("#ivSessOut");
     if (out) out.innerHTML = `<div style="color:var(--ink-3);font-size:calc(12.5px * var(--fs))">模拟考官正在点评本轮…</div>`;
-    let full = "", lastData = null;
+    let full = "", lastData = null, failed = "";
     try {
       const resp = await fetch("/api/interview/grade", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ category: sessState.session.category, question: r.question, answer: r.answer }),
+        body: JSON.stringify({
+          category: sessState.session.category, question: r.question, answer: r.answer,
+          sid, round_no: roundNo, kind: kd, attempt: att,
+        }),
       });
-      if (!resp.ok) throw new Error(await resp.text());
+      if (!resp.ok) throw new Error((await resp.text()).slice(0, 160));
       const reader = resp.body.getReader(), dec = new TextDecoder();
       let buf = "";
       while (true) {
@@ -10157,20 +10272,27 @@ async function renderInterview() {
           const ev = JSON.parse(line.slice(5).trim());
           if (ev.type === "result") { lastData = ev.data; if (out) out.innerHTML = ivResultHtml(ev.data); }
           else if (ev.type === "fallback") { full = ev.text; if (out) out.innerHTML = md(full); }
-          else if (ev.type === "error") { full += `\n\n**⚠ ${ev.text}**`; if (out) out.innerHTML = md(full); }
+          else if (ev.type === "error") { failed = ev.text; full += `\n\n**⚠ ${ev.text}**`; if (out) out.innerHTML = md(full); }
         }
       }
       if (lastData) {
-        sessState = await sessPost(`/api/interview/session/${sessState.session.sid}/score`, {
-          round_no: roundNo, content: lastData.content, logic: lastData.logic,
-          express: lastData.express, comment: lastData.summary || "",
-        });
+        // 服务端已按会话/轮次写回评分，这里只需刷新状态
+        sessState = await api("/api/interview/session/" + encodeURIComponent(sid));
         drawSess();
-      } else if (out) {
-        out.innerHTML = md(full || "点评未返回内容，可按自评清单自评");
+        const o2 = $("#ivSessOut");
+        if (o2) o2.innerHTML = ivResultHtml(lastData);
+        sessList = (await api("/api/interview/sessions")).items || sessList;
+        drawSessList();
+      } else {
+        const extra = md(full || "");
+        const degrade = await hintsBox(sid, `${extra}<div style="margin-top:6px;color:var(--ink-3);font-size:calc(12px * var(--fs))">点评未完成${failed ? "：" + esc(failed) : ""}，已保留原答，可稍后对任一已答轮次补评。</div>`);
+        const o2 = $("#ivSessOut");
+        if (o2) o2.innerHTML = degrade;
       }
     } catch (e) {
-      if (out) out.innerHTML = md(full + `\n\n**⚠ 点评失败：${esc(e.message)}**`);
+      const degrade = await hintsBox(sid, `${md(full)}<div style="margin-top:6px;color:var(--ink-3);font-size:calc(12px * var(--fs))">⚠ 点评失败：${esc(e.message)}。原答已保留，恢复网络后可对任一已答轮次补评。</div>`);
+      const o2 = $("#ivSessOut");
+      if (o2) o2.innerHTML = degrade;
     }
   }
 
@@ -10215,6 +10337,8 @@ async function renderInterview() {
       const sid = $("#ivSessResume").dataset.sid;
       if (sid) loadSess(sid);
     };
+    const tchk = $("#ivTimerChk");
+    if (tchk) tchk.onchange = () => setTimerOn(tchk.checked);
     drawSessList();
     drawSess();
   };
