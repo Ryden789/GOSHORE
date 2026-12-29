@@ -51,6 +51,7 @@ from . import (
     logging_setup,
     note_weak,
     ocr,
+    plan_service,
     planner,
     share,
     shenlun_notes,
@@ -1271,9 +1272,12 @@ def api_time_analysis():
 
 
 @app.get("/api/report/weekly")
-def api_weekly_report():
-    """每周学习诊断报告：本周 vs 上周，模块对比/薄弱考点/规则化建议。"""
-    return db.weekly_report()
+def api_weekly_report(target: str = "all"):
+    """每周学习诊断报告：本周 vs 上周，模块对比/薄弱考点/规则化建议。
+
+    EXAM-P1-002：`target=all|guokao|neimenggu` 切换分目标视图（历史按作答时快照归属）。
+    """
+    return plan_service.weekly_report_payload(target)
 
 
 @app.get("/api/wrong-book")
@@ -1577,6 +1581,21 @@ class PlanIn(BaseModel):
     exam_date: str = ""      # 'YYYY-MM-DD'，空则按通用 14 天计划
     days: int = 14
     daily_n: int = 30
+    # EXAM-P1-002：分钟预算与双考排期（不传 daily_minutes 沿用旧题量方式）
+    daily_minutes: int | None = None
+    ratio: list[int] | None = None
+    targets: dict | None = None
+    exam_dates: dict | None = None
+    date_sources: dict | None = None
+    replace_target: str = ""
+    preview: bool = False
+    generation_id: str = ""
+    idempotency_key: str = ""
+    mock_enabled: bool | None = None
+    continue_after_exam: bool = False
+    common_tasks: list | None = None
+    candidates: dict | None = None
+    start_day: str = ""
 
 
 def _weak_kaodian_pool() -> dict[str, list[str]]:
@@ -1598,49 +1617,91 @@ def api_ability_radar():
 @app.get("/api/study-plan")
 def api_study_plan():
     today = datetime.date.today().isoformat()
-    return {
-        "items": db.list_study_plan(),
-        "summary": db.study_plan_summary(today),
-        "today": today,
-        # N3：计划页需要预填已保存的考试日期
-        "exam_date": load_settings().get("exam_date", "") or "",
-    }
+    return plan_service.study_plan_payload(load_settings(), today)
 
 
 @app.post("/api/study-plan/generate")
 def api_study_plan_generate(b: PlanIn):
-    """按能力雷达 + 考试日期生成 14 天计划并落库（覆盖同日期旧计划）。"""
-    # N3：优先用本次传入的日期；没传则回落到设置里已保存的考试日期。
-    # 非法日期一律当作「没设」——不落库、也不传给 planner，避免脏值污染设置文件。
-    exam_date = (b.exam_date or "").strip() or (
-        load_settings().get("exam_date", "") or "")
+    """生成学习计划：不传 daily_minutes 走旧题量方式；传分钟预算走双考排期。"""
+    st = load_settings()
+    payload = b.model_dump()
+    patch = plan_service.settings_patch_from_payload(payload, st)
+    # N3：旧路径仍记住考试日期；新路径日期按目标保存
+    exam_date = (b.exam_date or "").strip() or (st.get("exam_date", "") or "")
     if db.exam_days_left(exam_date) is None:
         exam_date = ""
-    else:
-        save_settings({"exam_date": exam_date})   # 生成计划即记住考试日期
-    radar = db.ability_radar()
-    items = planner.build_plan(
-        radar, exam_date=exam_date,
-        days=max(1, min(60, b.days)), daily_n=max(10, min(200, b.daily_n)),
-        kaodian_pool=_weak_kaodian_pool())
-    n = db.save_study_plan(items)
-    today = datetime.date.today().isoformat()
-    return {"ok": True, "n": n, "items": db.list_study_plan(),
-            "summary": db.study_plan_summary(today), "today": today,
-            "exam_date": exam_date}
+    elif not patch.get("exam_targets"):
+        patch["exam_date"] = exam_date
+    if patch:
+        save_settings(patch)
+        st = load_settings()
+    res = plan_service.generate(payload, st, legacy_builder=_weak_kaodian_pool)
+    if not res.get("legacy"):
+        today = datetime.date.today().isoformat()
+        res["today"] = today
+        res["exam_date"] = exam_date
+    return res
 
 
 class PlanToggleIn(BaseModel):
     day: str
     module: str
     done: bool = True
+    task_id: str = ""
 
 
 @app.post("/api/study-plan/toggle")
 def api_study_plan_toggle(b: PlanToggleIn):
-    ok = db.toggle_study_plan(b.day, b.module, b.done)
     today = datetime.date.today().isoformat()
+    if b.task_id:
+        ok = db.toggle_plan_task(b.task_id, b.done)
+        return {"ok": ok, "summary": db.study_plan_summary(today)}
+    choices = db.plan_toggle_choices(b.day, b.module)
+    if len(choices) > 1:
+        return {"ok": False, "code": "ambiguous",
+                "error": "同日同名任务有多项，请选择具体任务",
+                "choices": [{"task_id": c["task_id"], "targets": c.get("targets") or [],
+                             "kind": c.get("kind"), "minutes": c.get("minutes"),
+                             "module": c.get("module")} for c in choices],
+                "summary": db.study_plan_summary(today)}
+    ok = db.toggle_study_plan(b.day, b.module, b.done)
     return {"ok": ok, "summary": db.study_plan_summary(today)}
+
+
+class PlanPreviewIn(BaseModel):
+    day: str
+    daily_minutes: int
+    target: str = ""
+
+
+@app.post("/api/study-plan/preview")
+def api_study_plan_preview(b: PlanPreviewIn):
+    """时间调小：保留已做/进行中/锁定，预览顺延与超预算停止自动追加。"""
+    return plan_service.preview_budget_change(b.day, b.daily_minutes, b.target)
+
+
+class PlanEventsIn(BaseModel):
+    events: list[dict] = []
+
+
+@app.post("/api/plan-events")
+def api_plan_events(b: PlanEventsIn):
+    """练习事件幂等写入（按 event_id 去重，跨午夜按本地时间分摊）。"""
+    return db.record_plan_events(b.events)
+
+
+@app.get("/api/study-plan/retest")
+def api_plan_retest(origin_doc_id: int = 0, module: str = "", kaodian: str = "",
+                    target: str = "", paper: str = "", year: str = "",
+                    difficulty: str = "", capability: str = "",
+                    task_id: str = "", limit: int = 10):
+    """换题复测候选：同能力考点、留卷/历史/材料排除、普通训练单列。"""
+    if task_id or capability:
+        return plan_service.essay_retest(task_id=task_id, capability=capability)
+    return plan_service.retest_candidates(
+        origin_doc_id=origin_doc_id, module=module, kaodian=kaodian,
+        target=target, paper=paper, year=year, difficulty=difficulty,
+        capability=capability, task_id=task_id, limit=limit)
 
 
 # ---------------- 词语填空 ----------------

@@ -409,7 +409,7 @@ SCHEMA = SHARED_SCHEMA + PERSONAL_SCHEMA
 _QID_OF_DOC = "(SELECT qid FROM documents WHERE id=?)"
 
 # 当前 schema 版本号（每次新增迁移步骤时 +1）
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 
 # ---------------- 桌面端「题库 / 个人库」拆分模式 ----------------
@@ -739,7 +739,7 @@ def snapshot_to(dest: Path | str) -> None:
 
 # 个人库最新 schema 版本，必须与 `_migrate()` 最后一步写入的值一致
 # （tests/test_personal_db_init.py::test_schema_version_constant_matches_migrate 守住）。
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 _personal_init_locks: dict[str, threading.Lock] = {}
 _personal_init_guard = threading.Lock()
@@ -1653,6 +1653,16 @@ def _migrate(conn: sqlite3.Connection) -> None:
         _ensure_topic_columns(conn)
         conn.execute(
             "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','16')"
+        )
+        conn.commit()
+
+    if v < 17:
+        # v17: EXAM-P1-002 双考日程：生成版本 / 稳定任务 / 练习事件。
+        # 只新增表并导入旧 study_plan（source='legacy'），旧表保留可回退。
+        _ensure_plan_tables(conn)
+        _migrate_legacy_study_plan(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO _meta(key,value) VALUES('schema_version','17')"
         )
         conn.commit()
 
@@ -4191,8 +4201,12 @@ def _period_module_stats(conn, start: float, end: float) -> tuple[list[dict], se
     return sorted(out, key=lambda x: -x["n"]), days
 
 
-def weekly_report() -> dict:
-    """本周（周一起）vs 上周诊断：模块对比、薄弱考点、批改/速算趋势、规则化建议。"""
+def weekly_report(target: str = "all") -> dict:
+    """本周（周一起）vs 上周诊断：模块对比、薄弱考点、批改/速算趋势、规则化建议。
+
+    EXAM-P1-002：增加 `target` 目标筛选（all/guokao/neimenggu）与 `plan_metrics`
+    分目标指标、`todo` 本周待处理事项；旧字段全部保留。
+    """
     lt = time.localtime()
     day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
     week_start = day_start - lt.tm_wday * 86400          # 本周一 0 点
@@ -4289,6 +4303,34 @@ def weekly_report() -> dict:
             (week_start,)).fetchall()
     ]
 
+    # EXAM-P1-002：分目标指标与本周待处理事项
+    plan_metrics = _plan_weekly_metrics(conn, week_start, now, target)
+    todo: list[dict] = []
+    rc = plan_metrics["retest_completion"]
+    if rc["due"] and rc["submitted"] < rc["due"]:
+        todo.append({
+            "type": "retest_due", "title": "继续待复测任务",
+            "text": f"本周还有 {rc['due'] - rc['submitted']} 项到期复测未提交",
+            "action": "retest",
+        })
+    if plan_metrics["first_answer"]["wrong"]:
+        w = plan_metrics["first_answer"]["wrong"]
+        todo.append({
+            "type": "wrong_reason", "title": "查看首答错因",
+            "text": f"本周独立首答答错 {w} 道，建议先看错因再做一组新材料复测",
+            "action": "first_wrong",
+        })
+    if plan_metrics["delayed_retest"]["judged"] and \
+            (plan_metrics["delayed_retest"]["rate"] or 0) < 0.6:
+        todo.append({
+            "type": "retest_low", "title": "换题再测",
+            "text": "延迟复测正确率偏低，下次练习已选一组同能力新材料",
+            "action": "retest",
+        })
+    if not todo and cur_total == 0:
+        todo.append({"type": "empty", "title": "本周暂无记录",
+                     "text": "先从计划页生成一份可完成的日程，或抽一组题热手",
+                     "action": "plan"})
     conn.close()
 
     # ---- 规则化建议 ----
@@ -4337,6 +4379,9 @@ def weekly_report() -> dict:
         "reason_top": reason_top,
         "pace": {"n": pace_n, "slow_correct": pace_slow_correct},
         "advice": advice,
+        "target": target or "all",
+        "plan_metrics": plan_metrics,
+        "todo": todo,
     }
 
 
@@ -6172,12 +6217,153 @@ def _ensure_study_plan(conn: sqlite3.Connection) -> None:
             PRIMARY KEY(day, module))""")
 
 
+def _ensure_plan_tables(conn: sqlite3.Connection) -> None:
+    """EXAM-P1-002 v17：生成版本 / 稳定任务 / 练习事件（个人数据表）。"""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS plan_generations(
+            generation_id TEXT PRIMARY KEY,
+            created_at REAL DEFAULT 0,
+            targets_json TEXT NOT NULL DEFAULT '[]',
+            params_json TEXT NOT NULL DEFAULT '{}',
+            summary_json TEXT NOT NULL DEFAULT '{}',
+            idempotency_key TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active')"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS plan_tasks(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL UNIQUE,
+            generation_id TEXT NOT NULL DEFAULT '',
+            plan_version INTEGER NOT NULL DEFAULT 1,
+            day TEXT NOT NULL DEFAULT '',
+            target_key TEXT NOT NULL DEFAULT '',
+            targets_json TEXT NOT NULL DEFAULT '[]',
+            common INTEGER NOT NULL DEFAULT 0,
+            module TEXT NOT NULL DEFAULT '',
+            kaodian TEXT NOT NULL DEFAULT '',
+            n INTEGER NOT NULL DEFAULT 0,
+            minutes INTEGER NOT NULL DEFAULT 0,
+            done INTEGER NOT NULL DEFAULT 0,
+            locked INTEGER NOT NULL DEFAULT 0,
+            lock_reason TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'planned',
+            kind TEXT NOT NULL DEFAULT 'practice',
+            purpose TEXT NOT NULL DEFAULT '',
+            difficulty TEXT NOT NULL DEFAULT '',
+            batch TEXT NOT NULL DEFAULT '',
+            round INTEGER NOT NULL DEFAULT 0,
+            material_fp TEXT NOT NULL DEFAULT '',
+            material_group TEXT NOT NULL DEFAULT '',
+            task_ref TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'generated',
+            order_idx INTEGER NOT NULL DEFAULT 0,
+            started_at REAL NOT NULL DEFAULT 0,
+            created_at REAL NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0,
+            archived_at REAL NOT NULL DEFAULT 0,
+            meta_json TEXT NOT NULL DEFAULT '{}')"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_plan_tasks_day ON plan_tasks(day)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_plan_tasks_gen ON plan_tasks(generation_id)"
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS plan_events(
+            event_id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL DEFAULT '',
+            session_id TEXT NOT NULL DEFAULT '',
+            account TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'first',
+            target TEXT NOT NULL DEFAULT '',
+            targets_json TEXT NOT NULL DEFAULT '[]',
+            module TEXT NOT NULL DEFAULT '',
+            kaodian TEXT NOT NULL DEFAULT '',
+            capability TEXT NOT NULL DEFAULT '',
+            doc_id INTEGER NOT NULL DEFAULT 0,
+            qid TEXT NOT NULL DEFAULT '',
+            material_fp TEXT NOT NULL DEFAULT '',
+            correct INTEGER,
+            independent INTEGER NOT NULL DEFAULT 0,
+            hint_used INTEGER NOT NULL DEFAULT 0,
+            pre_hint TEXT NOT NULL DEFAULT '',
+            score REAL DEFAULT 0,
+            full_score REAL DEFAULT 0,
+            budget_minutes REAL DEFAULT 0,
+            actual_minutes REAL DEFAULT 0,
+            start_at REAL NOT NULL DEFAULT 0,
+            end_at REAL NOT NULL DEFAULT 0,
+            local_day TEXT NOT NULL DEFAULT '',
+            occurred_at REAL NOT NULL DEFAULT 0,
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL DEFAULT 0)"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_plan_events_day ON plan_events(local_day)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_plan_events_task ON plan_events(task_id)"
+    )
+
+
+def _migrate_legacy_study_plan(conn: sqlite3.Connection) -> int:
+    """把旧 study_plan 导入 plan_tasks（source='legacy'，幂等）。
+
+    旧表按 (day, module) 唯一；新表用稳定 task_id=`legacy-<day>-<module>` 防重复导入。
+    日期、模块、考点、题量、完成状态逐项保留，兼容视图与旧数据完全一致。
+    """
+    _ensure_study_plan(conn)
+    try:
+        rows = conn.execute(
+            "SELECT day,module,n,done,kaodian FROM study_plan ORDER BY day,module"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return 0
+    now = time.time()
+    added = 0
+    for r in rows:
+        task_id = f"legacy-{r['day']}-{r['module']}"
+        exists = conn.execute(
+            "SELECT 1 FROM plan_tasks WHERE task_id=?", (task_id,)).fetchone()
+        if exists:
+            continue
+        done = 1 if r["done"] else 0
+        conn.execute(
+            """INSERT OR IGNORE INTO plan_tasks
+               (task_id,generation_id,plan_version,day,target_key,targets_json,common,
+                module,kaodian,n,minutes,done,locked,status,kind,source,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (task_id, "legacy", 1, r["day"], "", "[]", 0,
+             r["module"], r["kaodian"] or "", int(r["n"] or 0), 0, done, 0,
+             "done" if done else "planned", "practice", "legacy", now, now))
+        added += 1
+    return added
+
+
+def _plan_task_dict(row) -> dict:
+    d = dict(row)
+    try:
+        d["targets"] = json.loads(d.get("targets_json") or "[]")
+    except (TypeError, ValueError):
+        d["targets"] = []
+    try:
+        d["meta"] = json.loads(d.get("meta_json") or "{}")
+    except (TypeError, ValueError):
+        d["meta"] = {}
+    d["done"] = int(d.get("done") or 0)
+    d["common"] = bool(d.get("common"))
+    d["locked"] = bool(d.get("locked"))
+    return d
+
+
 def save_study_plan(items: list[dict]) -> int:
-    """覆盖式保存计划：先清掉 items 覆盖到的日期，再写入。返回写入条数。"""
+    """覆盖式保存计划（旧接口兼容）：清掉 items 覆盖到的日期再写入，并同步新表。"""
     if not items:
         return 0
     conn = connect()
     _ensure_study_plan(conn)
+    _ensure_plan_tables(conn)
     days = sorted({it["day"] for it in items})
     conn.executemany("DELETE FROM study_plan WHERE day=?", [(d,) for d in days])
     conn.executemany(
@@ -6185,28 +6371,121 @@ def save_study_plan(items: list[dict]) -> int:
         " VALUES(?,?,?,?,?)",
         [(it["day"], it["module"], int(it.get("n") or 0),
           int(it.get("done") or 0), it.get("kaodian") or "") for it in items])
+    conn.executemany(
+        "DELETE FROM plan_tasks WHERE day=? AND source='legacy' AND generation_id='legacy'",
+        [(d,) for d in days])
+    now = time.time()
+    for it in items:
+        task_id = f"legacy-{it['day']}-{it['module']}"
+        done = 1 if it.get("done") else 0
+        conn.execute(
+            """INSERT OR REPLACE INTO plan_tasks
+               (task_id,generation_id,plan_version,day,target_key,targets_json,common,
+                module,kaodian,n,minutes,done,locked,status,kind,source,created_at,updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (task_id, "legacy", 1, it["day"], "", "[]", 0, it["module"],
+             it.get("kaodian") or "", int(it.get("n") or 0),
+             int(it.get("minutes") or 0), done, 0,
+             "done" if done else "planned", "practice", "legacy", now, now))
     conn.commit()
     conn.close()
     return len(items)
 
 
-def list_study_plan(day_from: str = "") -> list[dict]:
+def list_study_plan(day_from: str = "", include_archived: bool = False) -> list[dict]:
+    """计划任务列表（新表优先，兼容旧字段 day/module/n/done/kaodian）。"""
     conn = connect()
     _ensure_study_plan(conn)
-    sql = "SELECT day,module,n,done,kaodian FROM study_plan"
+    _ensure_plan_tables(conn)
+    _migrate_legacy_study_plan(conn)
+    sql = "SELECT * FROM plan_tasks"
+    where: list[str] = []
     args: list = []
     if day_from:
-        sql += " WHERE day>=?"
+        where.append("day>=?")
         args.append(day_from)
-    sql += " ORDER BY day, module"
-    rows = conn.execute(sql, args).fetchall()
+    if not include_archived:
+        where.append("archived_at=0")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY day, order_idx, id"
+    rows = conn.execute(sql, tuple(args)).fetchall()
+    conn.commit()
     conn.close()
-    return [dict(r) for r in rows]
+    return [_plan_task_dict(r) for r in rows]
+
+
+def get_plan_task(task_id: str) -> dict | None:
+    conn = connect()
+    _ensure_plan_tables(conn)
+    row = conn.execute(
+        "SELECT * FROM plan_tasks WHERE task_id=?", (str(task_id or ""),)).fetchone()
+    conn.close()
+    return _plan_task_dict(row) if row else None
+
+
+def plan_toggle_choices(day: str, module: str) -> list[dict]:
+    """旧接口按 day+module 勾选时，同名多项需让用户选择具体任务。"""
+    conn = connect()
+    _ensure_plan_tables(conn)
+    rows = conn.execute(
+        "SELECT * FROM plan_tasks WHERE day=? AND module=? AND archived_at=0"
+        " ORDER BY order_idx, id", (str(day or ""), str(module or ""))).fetchall()
+    conn.close()
+    return [_plan_task_dict(r) for r in rows]
+
+
+def toggle_plan_task(task_id: str, done: bool) -> bool:
+    conn = connect()
+    _ensure_plan_tables(conn)
+    now = time.time()
+    row = conn.execute(
+        "SELECT * FROM plan_tasks WHERE task_id=?", (str(task_id or ""),)).fetchone()
+    if not row:
+        conn.close()
+        return False
+    status = "done" if done else (
+        "started" if float(row["started_at"] or 0) > 0 else "planned")
+    conn.execute(
+        "UPDATE plan_tasks SET done=?, status=?, updated_at=? WHERE task_id=?",
+        (1 if done else 0, status, now, str(task_id)))
+    # 旧表同步（同名唯一时）
+    if row["day"] and row["module"]:
+        cnt = conn.execute(
+            "SELECT COUNT(*) c FROM plan_tasks WHERE day=? AND module=? AND archived_at=0",
+            (row["day"], row["module"])).fetchone()["c"]
+        if int(cnt or 0) == 1:
+            conn.execute(
+                "UPDATE study_plan SET done=? WHERE day=? AND module=?",
+                (1 if done else 0, row["day"], row["module"]))
+    conn.commit()
+    conn.close()
+    return True
 
 
 def toggle_study_plan(day: str, module: str, done: bool) -> bool:
     conn = connect()
     _ensure_study_plan(conn)
+    _ensure_plan_tables(conn)
+    rows = conn.execute(
+        "SELECT task_id FROM plan_tasks WHERE day=? AND module=? AND archived_at=0",
+        (str(day or ""), str(module or ""))).fetchall()
+    now = time.time()
+    if len(rows) == 1:
+        tid = rows[0]["task_id"]
+        status = "done" if done else "planned"
+        conn.execute(
+            "UPDATE plan_tasks SET done=?, status=?, updated_at=? WHERE task_id=?",
+            (1 if done else 0, status, now, tid))
+        conn.execute("UPDATE study_plan SET done=? WHERE day=? AND module=?",
+                     (1 if done else 0, day, module))
+        conn.commit()
+        conn.close()
+        return True
+    if len(rows) > 1:
+        # 同名多项：旧接口不做猜测，交由 API 提示选择 task_id
+        conn.close()
+        return False
     cur = conn.execute("UPDATE study_plan SET done=? WHERE day=? AND module=?",
                        (1 if done else 0, day, module))
     conn.commit()
@@ -6216,7 +6495,7 @@ def toggle_study_plan(day: str, module: str, done: bool) -> bool:
 
 
 def study_plan_summary(today: str = "") -> dict:
-    """计划进度：总题量/已完成/按天聚合/今日任务。"""
+    """计划进度：总题量/已完成/按天聚合/今日任务（新任务视图兼容旧字段）。"""
     items = list_study_plan()
     total = sum(int(it["n"] or 0) for it in items)
     done = sum(int(it["n"] or 0) for it in items if it["done"])
@@ -6236,6 +6515,558 @@ def study_plan_summary(today: str = "") -> dict:
         "rate": round(done / total, 4) if total else 0.0,
         "days": sorted(by_day.values(), key=lambda x: x["day"]),
         "today": today_items,
+    }
+
+
+# ---------------- EXAM-P1-002：生成版本与练习事件 ----------------
+
+def save_plan_generation(generation_id: str, targets: list, params: dict,
+                         summary: dict, idempotency_key: str = "") -> dict:
+    conn = connect()
+    _ensure_plan_tables(conn)
+    now = time.time()
+    conn.execute(
+        """INSERT OR REPLACE INTO plan_generations
+           (generation_id,created_at,targets_json,params_json,summary_json,
+            idempotency_key,status)
+           VALUES(?,?,?,?,?,?, 'active')""",
+        (str(generation_id), now, json.dumps(targets or [], ensure_ascii=False),
+         json.dumps(params or {}, ensure_ascii=False),
+         json.dumps(summary or {}, ensure_ascii=False),
+         str(idempotency_key or "")))
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM plan_generations WHERE generation_id=?",
+        (str(generation_id),)).fetchone()
+    conn.close()
+    return _plan_generation_dict(row)
+
+
+def _plan_generation_dict(row) -> dict:
+    d = dict(row)
+    for k in ("targets_json", "params_json", "summary_json"):
+        try:
+            d[k[:-5]] = json.loads(d.get(k) or "null")
+        except (TypeError, ValueError):
+            d[k[:-5]] = [] if k == "targets_json" else {}
+        d.pop(k, None)
+    return d
+
+
+def get_plan_generation(generation_id: str) -> dict | None:
+    conn = connect()
+    _ensure_plan_tables(conn)
+    row = conn.execute(
+        "SELECT * FROM plan_generations WHERE generation_id=?",
+        (str(generation_id or ""),)).fetchone()
+    conn.close()
+    return _plan_generation_dict(row) if row else None
+
+
+def find_plan_generation_by_key(idempotency_key: str) -> dict | None:
+    key = str(idempotency_key or "").strip()
+    if not key:
+        return None
+    conn = connect()
+    _ensure_plan_tables(conn)
+    row = conn.execute(
+        "SELECT * FROM plan_generations WHERE idempotency_key=?"
+        " ORDER BY created_at DESC LIMIT 1", (key,)).fetchone()
+    conn.close()
+    return _plan_generation_dict(row) if row else None
+
+
+def list_plan_generations(limit: int = 20) -> list[dict]:
+    conn = connect()
+    _ensure_plan_tables(conn)
+    rows = conn.execute(
+        "SELECT * FROM plan_generations ORDER BY created_at DESC LIMIT ?",
+        (max(1, int(limit)),)).fetchall()
+    conn.close()
+    return [_plan_generation_dict(r) for r in rows]
+
+
+def insert_plan_tasks(tasks: list[dict], generation_id: str,
+                      plan_version: int = 1) -> int:
+    """写入一批新任务（稳定 task_id 已存在则跳过，保证重复生成幂等）。"""
+    if not tasks:
+        return 0
+    conn = connect()
+    _ensure_plan_tables(conn)
+    now = time.time()
+    n = 0
+    for i, t in enumerate(tasks):
+        tid = str(t.get("task_id") or "")
+        if not tid:
+            continue
+        if conn.execute("SELECT 1 FROM plan_tasks WHERE task_id=?", (tid,)).fetchone():
+            continue
+        conn.execute(
+            """INSERT INTO plan_tasks
+               (task_id,generation_id,plan_version,day,target_key,targets_json,common,
+                module,kaodian,n,minutes,done,locked,lock_reason,status,kind,purpose,
+                difficulty,batch,round,material_fp,material_group,task_ref,source,
+                order_idx,started_at,created_at,updated_at,archived_at,meta_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (tid, str(generation_id or ""), int(plan_version or 1),
+             str(t.get("day") or ""), str(t.get("target_key") or ""),
+             json.dumps(t.get("targets") or [], ensure_ascii=False),
+             1 if t.get("common") else 0,
+             str(t.get("module") or ""), str(t.get("kaodian") or ""),
+             int(t.get("n") or 0), int(t.get("minutes") or 0),
+             1 if t.get("done") else 0, 1 if t.get("locked") else 0,
+             str(t.get("lock_reason") or ""),
+             str(t.get("status") or ("done" if t.get("done") else "planned")),
+             str(t.get("kind") or "practice"), str(t.get("purpose") or ""),
+             str(t.get("difficulty") or ""), str(t.get("batch") or ""),
+             int(t.get("round") or 0), str(t.get("material_fp") or ""),
+             str(t.get("material_group") or ""), str(t.get("task_ref") or ""),
+             str(t.get("source") or "generated"), int(t.get("order_idx", i)),
+             float(t.get("started_at") or 0), now, now, 0,
+             json.dumps(t.get("meta") or {}, ensure_ascii=False)))
+        n += 1
+    conn.commit()
+    conn.close()
+    return n
+
+
+def delete_plan_tasks(task_ids: list[str]) -> int:
+    ids = [str(t) for t in (task_ids or []) if str(t or "").strip()]
+    if not ids:
+        return 0
+    conn = connect()
+    _ensure_plan_tables(conn)
+    ph = ",".join("?" * len(ids))
+    cur = conn.execute(f"DELETE FROM plan_tasks WHERE task_id IN ({ph})", tuple(ids))
+    conn.commit()
+    conn.close()
+    return int(cur.rowcount or 0)
+
+
+def archive_plan_tasks(target: str, before_day: str = "") -> int:
+    """归档某目标在指定日期之前的未完成任务（目标过期）。"""
+    conn = connect()
+    _ensure_plan_tables(conn)
+    now = time.time()
+    rows = conn.execute(
+        "SELECT * FROM plan_tasks WHERE archived_at=0").fetchall()
+    n = 0
+    for r in rows:
+        d = _plan_task_dict(r)
+        if target and target not in (d.get("targets") or []) and d.get("target_key") != target:
+            continue
+        if before_day and str(d.get("day") or "") >= before_day:
+            continue
+        if d.get("done"):
+            continue
+        conn.execute(
+            "UPDATE plan_tasks SET status='archived', archived_at=?, updated_at=?"
+            " WHERE task_id=?", (now, now, d["task_id"]))
+        n += 1
+    conn.commit()
+    conn.close()
+    return n
+
+
+def update_plan_task(task_id: str, **fields) -> bool:
+    allowed = {
+        "day", "minutes", "n", "done", "locked", "lock_reason", "status",
+        "started_at", "archived_at", "targets_json", "target_key", "meta_json",
+        "purpose", "kind", "order_idx",
+    }
+    sets = []
+    args: list = []
+    for k, v in fields.items():
+        if k not in allowed:
+            continue
+        if k in ("targets_json", "meta_json"):
+            v = json.dumps(v, ensure_ascii=False)
+        sets.append(f"{k}=?")
+        args.append(v)
+    if not sets:
+        return False
+    sets.append("updated_at=?")
+    args.append(time.time())
+    args.append(str(task_id or ""))
+    conn = connect()
+    _ensure_plan_tables(conn)
+    cur = conn.execute(
+        f"UPDATE plan_tasks SET {', '.join(sets)} WHERE task_id=?", tuple(args))
+    conn.commit()
+    conn.close()
+    return cur.rowcount > 0
+
+
+def record_plan_events(events: list[dict]) -> dict:
+    """幂等写入练习事件：按 event_id 去重，重复同步/重试不累加。"""
+    conn = connect()
+    _ensure_plan_tables(conn)
+    now = time.time()
+    inserted = 0
+    replayed = 0
+    stored: list[dict] = []
+    acct = str(current_user() or "")
+    for raw in events or []:
+        if not isinstance(raw, dict):
+            continue
+        ev = _normalize_plan_event(raw, acct, now)
+        if not ev:
+            continue
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO plan_events
+               (event_id,task_id,session_id,account,kind,target,targets_json,
+                module,kaodian,capability,doc_id,qid,material_fp,correct,independent,
+                hint_used,pre_hint,score,full_score,budget_minutes,actual_minutes,
+                start_at,end_at,local_day,occurred_at,meta_json,created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (ev["event_id"], ev["task_id"], ev["session_id"], ev["account"],
+             ev["kind"], ev["target"], json.dumps(ev["targets"], ensure_ascii=False),
+             ev["module"], ev["kaodian"], ev["capability"], ev["doc_id"],
+             ev["qid"], ev["material_fp"], ev["correct"], ev["independent"],
+             ev["hint_used"], ev["pre_hint"], ev["score"], ev["full_score"],
+             ev["budget_minutes"], ev["actual_minutes"], ev["start_at"],
+             ev["end_at"], ev["local_day"], ev["occurred_at"],
+             json.dumps(ev["meta"], ensure_ascii=False), now))
+        if cur.rowcount:
+            inserted += 1
+        else:
+            replayed += 1
+        stored.append(ev)
+    conn.commit()
+    conn.close()
+    return {"ok": True, "inserted": inserted, "replayed": replayed,
+            "total": len(events or []), "events": stored}
+
+
+def _event_target_snapshot(raw: dict, task_row=None) -> tuple[str, list]:
+    """作答时目标快照：显式传入优先，其次任务归属；缺目标归未归属（''）。"""
+    targets: list[str] = []
+    t_in = raw.get("targets")
+    if isinstance(t_in, (list, tuple)):
+        targets = [str(x) for x in t_in if str(x or "").strip()]
+    t = str(raw.get("target") or "").strip()
+    if t and t not in targets:
+        targets = [t] + targets
+    if not targets and task_row is not None:
+        try:
+            targets = json.loads(task_row["targets_json"] or "[]")
+        except (TypeError, ValueError):
+            targets = []
+        if not targets and str(task_row["target_key"] or ""):
+            targets = [str(task_row["target_key"])]
+    if t:
+        primary = t
+    elif targets:
+        primary = targets[0]
+    else:
+        primary = ""
+    return primary, targets
+
+
+def _normalize_plan_event(raw: dict, acct: str, now: float) -> dict | None:
+    event_id = str(raw.get("event_id") or "").strip()
+    if not event_id:
+        event_id = "ev-" + uuid.uuid4().hex[:16]
+    try:
+        doc_id = int(raw.get("doc_id") or 0)
+    except (TypeError, ValueError):
+        doc_id = 0
+    correct = _tri_bool(raw.get("correct"))
+    hint_used = 1 if _tri_bool(raw.get("hint_used")) else 0
+    pre_hint = str(raw.get("pre_hint") or "").strip().lower()
+    if pre_hint in ("1", "true", "yes"):
+        pre_hint = "hint"
+    if pre_hint not in ("", "material", "reference", "hint"):
+        pre_hint = "hint" if pre_hint else ""
+    kind = str(raw.get("kind") or "first").strip().lower()
+    independent_in = raw.get("independent")
+    if independent_in is None:
+        independent = 1 if (not hint_used and pre_hint in ("", "none")) else 0
+    else:
+        independent = 1 if _tri_bool(independent_in) else 0
+    try:
+        start_at = float(raw.get("start_at") or 0)
+    except (TypeError, ValueError):
+        start_at = 0.0
+    try:
+        end_at = float(raw.get("end_at") or 0)
+    except (TypeError, ValueError):
+        end_at = 0.0
+    try:
+        occurred_at = float(raw.get("occurred_at") or 0)
+    except (TypeError, ValueError):
+        occurred_at = 0.0
+    if not occurred_at:
+        occurred_at = end_at or start_at or now
+    if not start_at and end_at and float(raw.get("actual_minutes") or 0) > 0:
+        start_at = end_at - float(raw.get("actual_minutes") or 0) * 60
+    if not end_at and start_at and float(raw.get("actual_minutes") or 0) > 0:
+        end_at = start_at + float(raw.get("actual_minutes") or 0) * 60
+    if not start_at:
+        start_at = occurred_at
+    if not end_at:
+        end_at = start_at
+    actual_minutes = raw.get("actual_minutes")
+    if actual_minutes in (None, ""):
+        actual_minutes = max(0.0, (end_at - start_at) / 60.0)
+    try:
+        actual_minutes = float(actual_minutes)
+    except (TypeError, ValueError):
+        actual_minutes = 0.0
+    try:
+        budget_minutes = float(raw.get("budget_minutes") or 0)
+    except (TypeError, ValueError):
+        budget_minutes = 0.0
+    try:
+        score = float(raw.get("score") or 0)
+        full_score = float(raw.get("full_score") or 0)
+    except (TypeError, ValueError):
+        score = 0.0
+        full_score = 0.0
+    local_day = str(raw.get("local_day") or "").strip()
+    if not local_day:
+        local_day = time.strftime("%Y-%m-%d", time.localtime(start_at or occurred_at))
+    task_id = str(raw.get("task_id") or "").strip()
+    task_row = None
+    if task_id:
+        try:
+            conn = connect()
+            task_row = conn.execute(
+                "SELECT targets_json,target_key FROM plan_tasks WHERE task_id=?",
+                (task_id,)).fetchone()
+            conn.close()
+        except sqlite3.Error:
+            task_row = None
+    target, targets = _event_target_snapshot(raw, task_row)
+    meta = raw.get("meta") if isinstance(raw.get("meta"), dict) else {}
+    if raw.get("self_score") is not None:
+        meta = {**meta, "self_score": raw.get("self_score")}
+    if raw.get("ai_score") is not None:
+        meta = {**meta, "ai_score": raw.get("ai_score")}
+    if raw.get("stage"):
+        meta = {**meta, "stage": raw.get("stage")}
+    return {
+        "event_id": event_id, "task_id": task_id,
+        "session_id": str(raw.get("session_id") or ""),
+        "account": str(raw.get("account") or acct),
+        "kind": kind, "target": target, "targets": targets,
+        "module": str(raw.get("module") or ""),
+        "kaodian": str(raw.get("kaodian") or ""),
+        "capability": str(raw.get("capability") or ""),
+        "doc_id": doc_id, "qid": str(raw.get("qid") or ""),
+        "material_fp": str(raw.get("material_fp") or ""),
+        "correct": None if correct is None else (1 if correct else 0),
+        "independent": independent, "hint_used": hint_used,
+        "pre_hint": pre_hint, "score": score, "full_score": full_score,
+        "budget_minutes": budget_minutes, "actual_minutes": actual_minutes,
+        "start_at": start_at, "end_at": end_at, "local_day": local_day,
+        "occurred_at": occurred_at, "meta": meta,
+    }
+
+
+def _plan_event_dict(row) -> dict:
+    d = dict(row)
+    for k, default in (("targets_json", []), ("meta_json", {})):
+        try:
+            d[k[:-5]] = json.loads(d.get(k) or "null") or default
+        except (TypeError, ValueError):
+            d[k[:-5]] = default
+        d.pop(k, None)
+    return d
+
+
+def list_plan_events(day_from: str = "", day_to: str = "", target: str = "",
+                     kind: str = "", limit: int = 5000) -> list[dict]:
+    conn = connect()
+    _ensure_plan_tables(conn)
+    sql = "SELECT * FROM plan_events WHERE 1=1"
+    args: list = []
+    if day_from:
+        sql += " AND local_day>=?"
+        args.append(day_from)
+    if day_to:
+        sql += " AND local_day<=?"
+        args.append(day_to)
+    if kind:
+        sql += " AND kind=?"
+        args.append(kind)
+    sql += " ORDER BY occurred_at, event_id LIMIT ?"
+    args.append(max(1, int(limit)))
+    rows = conn.execute(sql, tuple(args)).fetchall()
+    conn.close()
+    out = [_plan_event_dict(r) for r in rows]
+    if target and target != "all":
+        out = [e for e in out if target in (e.get("targets") or [])
+               or e.get("target") == target]
+    return out
+
+
+def split_minutes_by_local_day(start_at: float, end_at: float,
+                               actual_minutes: float = 0.0) -> dict[str, float]:
+    """跨午夜事件按本地时间分摊到各自然日；起止缺失时回落到 actual_minutes。"""
+    if not start_at:
+        return {}
+    end = end_at if end_at and end_at > start_at else start_at
+    total_sec = end - start_at
+    if total_sec <= 0:
+        day = time.strftime("%Y-%m-%d", time.localtime(start_at))
+        return {day: round(float(actual_minutes or 0.0), 2)}
+    out: dict[str, float] = {}
+    cur = start_at
+    while cur < end:
+        lt = time.localtime(cur)
+        day_start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+        day_end = day_start + 86400
+        seg_end = min(end, day_end)
+        seg_min = (seg_end - cur) / 60.0
+        if actual_minutes and total_sec > 0:
+            seg_min = float(actual_minutes) * ((seg_end - cur) / total_sec)
+        day = time.strftime("%Y-%m-%d", time.localtime(cur))
+        out[day] = round(out.get(day, 0.0) + seg_min, 2)
+        cur = seg_end
+    return out
+
+
+def _plan_weekly_metrics(conn, week_start: float, now: float,
+                         target: str = "all") -> dict:
+    """周报分目标指标：首答/延迟复测/辅助/申论迁移/复测完成率/用时偏差。"""
+    try:
+        rows = conn.execute(
+            "SELECT * FROM plan_events WHERE occurred_at>=? AND occurred_at<=?",
+            (week_start, now)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []
+    events = [_plan_event_dict(r) for r in rows]
+    if target and target != "all":
+        events = [e for e in events if target in (e.get("targets") or [])
+                  or e.get("target") == target]
+
+    first = {"ok": 0, "wrong": 0, "unanswered": 0, "pending": 0,
+             "judged": 0, "total": 0, "rate": None}
+    delay = {"ok": 0, "wrong": 0, "judged": 0, "total": 0, "rate": None}
+    aux = {"ok": 0, "wrong": 0, "judged": 0, "total": 0, "rate": None}
+    essay = {"score": 0.0, "full": 0.0, "rate": None, "items": 0}
+    deviation = {"actual_minutes": 0.0, "budget_minutes": 0.0, "diff": 0.0}
+    unclassified = 0
+    legacy_limited = 0
+    daily: dict[str, float] = {}
+
+    def _status_of(e):
+        meta = e.get("meta") or {}
+        st = str(meta.get("status") or "").lower()
+        if st in ("pending", "待核"):
+            return "pending"
+        if st in ("blank", "unanswered", "skip", "skipped", "未答"):
+            return "unanswered"
+        c = e.get("correct")
+        if c is None:
+            return "unanswered"
+        return "ok" if int(c) == 1 else "wrong"
+
+    for e in events:
+        if not e.get("target") and not (e.get("targets") or []):
+            unclassified += 1
+        if e.get("kind") == "first":
+            first["total"] += 1
+            st = _status_of(e)
+            if st == "pending":
+                first["pending"] += 1
+            elif st == "unanswered":
+                first["unanswered"] += 1
+            elif st == "ok":
+                first["ok"] += 1
+            else:
+                first["wrong"] += 1
+            if (e.get("meta") or {}).get("legacy"):
+                legacy_limited += 1
+        elif e.get("kind") in ("delay_retest", "retest", "swap"):
+            if int(e.get("independent") or 0) == 1 and not e.get("hint_used"):
+                delay["total"] += 1
+                st = _status_of(e)
+                if st == "ok":
+                    delay["ok"] += 1
+                elif st == "wrong":
+                    delay["wrong"] += 1
+            else:
+                aux["total"] += 1
+                st = _status_of(e)
+                if st == "ok":
+                    aux["ok"] += 1
+                elif st == "wrong":
+                    aux["wrong"] += 1
+        elif e.get("kind") in ("aux", "hint", "correction"):
+            aux["total"] += 1
+            st = _status_of(e)
+            if st == "ok":
+                aux["ok"] += 1
+            elif st == "wrong":
+                aux["wrong"] += 1
+        elif e.get("kind") in ("essay_transfer", "essay_retest"):
+            essay["items"] += 1
+            essay["score"] += float(e.get("score") or 0)
+            essay["full"] += float(e.get("full_score") or 0)
+        if float(e.get("budget_minutes") or 0) > 0 or float(e.get("actual_minutes") or 0) > 0:
+            deviation["actual_minutes"] += float(e.get("actual_minutes") or 0)
+            deviation["budget_minutes"] += float(e.get("budget_minutes") or 0)
+        for day, mins in split_minutes_by_local_day(
+                float(e.get("start_at") or 0), float(e.get("end_at") or 0),
+                float(e.get("actual_minutes") or 0)).items():
+            daily[day] = round(daily.get(day, 0.0) + mins, 2)
+
+    first["judged"] = first["ok"] + first["wrong"]
+    first["rate"] = (round(first["ok"] / first["judged"], 4)
+                     if first["judged"] else None)
+    delay["judged"] = delay["ok"] + delay["wrong"]
+    delay["rate"] = (round(delay["ok"] / delay["judged"], 4)
+                     if delay["judged"] else None)
+    aux["judged"] = aux["ok"] + aux["wrong"]
+    aux["rate"] = (round(aux["ok"] / aux["judged"], 4) if aux["judged"] else None)
+    essay["score"] = round(essay["score"], 2)
+    essay["full"] = round(essay["full"], 2)
+    essay["rate"] = (round(essay["score"] / essay["full"], 4)
+                     if essay["full"] else None)
+    deviation["actual_minutes"] = round(deviation["actual_minutes"], 1)
+    deviation["budget_minutes"] = round(deviation["budget_minutes"], 1)
+    deviation["diff"] = round(
+        deviation["actual_minutes"] - deviation["budget_minutes"], 1)
+
+    # 复测完成率：当期到期复测任务 / 已提交复测事件
+    due_ids: list[str] = []
+    try:
+        trows = conn.execute(
+            "SELECT task_id,day,targets_json,target_key FROM plan_tasks"
+            " WHERE kind='retest' AND archived_at=0 AND day>=? AND day<=?",
+            (time.strftime("%Y-%m-%d", time.localtime(week_start)),
+             time.strftime("%Y-%m-%d", time.localtime(now)))).fetchall()
+        for r in trows:
+            try:
+                tgs = json.loads(r["targets_json"] or "[]")
+            except (TypeError, ValueError):
+                tgs = []
+            if target and target != "all" and target not in tgs \
+                    and str(r["target_key"] or "") != target:
+                continue
+            due_ids.append(str(r["task_id"]))
+    except sqlite3.OperationalError:
+        due_ids = []
+    submitted_ids = {str(e.get("task_id")) for e in events
+                     if e.get("kind") in ("delay_retest", "retest")
+                     and str(e.get("task_id") or "") in set(due_ids)}
+    completion = {
+        "due": len(due_ids),
+        "submitted": len(submitted_ids),
+        "rate": round(len(submitted_ids) / len(due_ids), 4) if due_ids else None,
+    }
+    return {
+        "first_answer": first,
+        "delayed_retest": delay,
+        "auxiliary": aux,
+        "essay_transfer": essay,
+        "retest_completion": completion,
+        "time_deviation": deviation,
+        "unclassified": unclassified,
+        "legacy_limited": legacy_limited,
+        "daily_minutes": {k: daily[k] for k in sorted(daily)},
     }
 
 

@@ -744,37 +744,74 @@ async function renderTimeAnalysis() {
 async function renderReport() {
   const rep = await api("/api/report/weekly");
   const s = rep.summary || {};
+  const pm = rep.plan_metrics || {};
+  const first = pm.first_answer || {};
+  const delay = pm.delayed_retest || {};
+  const aux = pm.auxiliary || {};
+  const rc = pm.retest_completion || {};
+  const dev = pm.time_deviation || {};
+  const pctTxt = m => m && m.judged ? `${m.ok}/${m.judged}（${Math.round((m.rate || 0) * 1000) / 10}%）` : "暂无记录";
+  const todo = rep.todo || [];
   view.innerHTML = `
+    <div class="card" id="mRpTodo">
+      <h3>本周还需处理什么</h3>
+      ${todo.length ? todo.map(t => `
+        <div style="padding:7px 0;border-top:1px solid var(--line-soft);font-size:calc(14px * var(--fs))">
+          <b>${esc(t.title || "")}</b>：${esc(t.text || "")}
+        </div>`).join("") : `<p class="muted" style="margin:0">本周暂无待处理事项，保持节奏。</p>`}
+    </div>
     <div class="card">
       <h3>本周诊断（${esc(rep.range || "")}）</h3>
       <div class="stat-grid" style="margin-top:4px">
         <div class="stat"><b>${s.total ?? 0}</b><span>本周做题</span></div>
         <div class="stat"><b>${s.minutes ?? 0}</b><span>分钟 · ${s.days ?? 0} 天</span></div>
       </div>
-      ${(rep.compare || []).length ? `
-        <div style="margin-top:10px">${rep.compare.map(m => `
-          <div class="kd-row" style="padding:5px 0;border-top:1px solid var(--line-soft)">
-            <span class="kn">${esc(m.module)}</span>
-            <span>${m.n} 题 · ${m.rate}%${m.d_rate != null ?
-              ` <span style="color:${m.d_rate >= 0 ? "var(--green)" : "var(--cinnabar)"}">
-                ${m.d_rate >= 0 ? "↑" : "↓"}${Math.abs(m.d_rate)}</span>` : ""}</span>
-          </div>`).join("")}</div>` : ""}
+      <button class="btn btn-sm btn-block" id="mRpToggle" style="margin-top:10px">展开用时与分组明细</button>
     </div>
-    ${(rep.reason_top || []).length ? `
-    <div class="card">
-      <h3>高频错因 TOP${rep.reason_top.length}</h3>
-      ${rep.reason_top.map((r, i) => `
-        <div class="kd-row" style="padding:6px 0;border-top:1px solid var(--line-soft)">
-          <span class="kn">#${i + 1} ${esc(r.reason)}</span>
-          <span style="color:var(--cinnabar)">${r.c} 题</span>
-        </div>`).join("")}
-    </div>` : ""}
+    <div id="mRpDetail" style="display:none">
+      <div class="card">
+        <h3>分目标指标</h3>
+        <div class="kd-row" style="padding:5px 0"><span class="kn">独立首答正确率</span><span>${pctTxt(first)}</span></div>
+        <div class="kd-row" style="padding:5px 0"><span class="kn">延迟独立复测</span><span>${pctTxt(delay)}</span></div>
+        <div class="kd-row" style="padding:5px 0"><span class="kn">辅助练习</span><span>${pctTxt(aux)}</span></div>
+        <div class="kd-row" style="padding:5px 0"><span class="kn">复测完成率</span><span>${rc.due ? `${rc.submitted}/${rc.due}` : "暂无记录"}</span></div>
+        <div class="kd-row" style="padding:5px 0"><span class="kn">任务用时偏差</span><span>${dev.diff === undefined ? "暂无记录" : (dev.diff > 0 ? "+" : "") + dev.diff + " 分钟"}</span></div>
+      </div>
+      ${(rep.compare || []).length ? `
+        <div class="card">
+          <h3>模块周对比</h3>
+          ${rep.compare.map(m => `
+            <div class="kd-row" style="padding:5px 0;border-top:1px solid var(--line-soft)">
+              <span class="kn">${esc(m.module)}</span>
+              <span>${m.n} 题 · ${m.rate}%${m.d_rate != null ?
+                ` <span style="color:${m.d_rate >= 0 ? "var(--green)" : "var(--cinnabar)"}">
+                  ${m.d_rate >= 0 ? "↑" : "↓"}${Math.abs(m.d_rate)}</span>` : ""}</span>
+            </div>`).join("")}
+        </div>` : ""}
+      ${(rep.reason_top || []).length ? `
+      <div class="card">
+        <h3>高频错因 TOP${rep.reason_top.length}</h3>
+        ${rep.reason_top.map((r, i) => `
+          <div class="kd-row" style="padding:6px 0;border-top:1px solid var(--line-soft)">
+            <span class="kn">#${i + 1} ${esc(r.reason)}</span>
+            <span style="color:var(--cinnabar)">${r.c} 题</span>
+          </div>`).join("")}
+      </div>` : ""}
+    </div>
     <div class="card">
       <h3>本周建议</h3>
       ${(rep.advice || []).length
         ? rep.advice.map(a => `<div style="padding:7px 0;border-top:1px solid var(--line-soft);font-size:calc(14px * var(--fs))">${esc(a)}</div>`).join("")
         : `<p class="muted" style="margin:0">本周数据不足，先做一套题吧。</p>`}
     </div>`;
+  const tgBtn = $("#mRpToggle");
+  if (tgBtn) tgBtn.onclick = () => {
+    const box = $("#mRpDetail");
+    if (!box) return;
+    const open = box.style.display !== "none";
+    box.style.display = open ? "none" : "block";
+    tgBtn.textContent = open ? "展开用时与分组明细" : "收起明细";
+  };
 }
 /* ---------- 占位页（移植中） ---------- */
 
@@ -1191,20 +1228,34 @@ function mRadarSvg(items) {
     ${dots}${labels}</svg>`;
 }
 
+const M_PLAN_TG = { guokao: "国考", neimenggu: "内蒙古", shiye_c: "事业单位C类", other: "拓展联考" };
+
 async function renderPlan() {
   const rad = (await api("/api/ability/radar")).items;
   const plan = await api("/api/study-plan");
   let items = plan.items || [], todayStr = plan.today || "";
   let summary = plan.summary || { total: 0, done: 0, rate: 0 };
   const examDate = plan.exam_date || "";   // N3：预填已保存的考试日期
+  const tgCfg = plan.targets || { primary: "", secondary: "", active: [], dates: {} };
+  const activeTargets = (tgCfg.active && tgCfg.active.length) ? tgCfg.active : [];
+  const tgLabel = t => M_PLAN_TG[t] || t || "未归属";
+  let lastDays = [];
+  let lastConflicts = plan.conflicts || [];
+  let lastArchived = plan.archived || [];
   // N2：把今日计划完成度同步给提醒（planOnly 时据此决定要不要打扰）
   syncPlanState(todayStr, summary.done, summary.total);
   syncWidget(examDate, summary.done, summary.total);   // G8：同步给桌面小组件
 
+  const mDateInputs = activeTargets.length ? activeTargets.map(t => `
+    <label class="g-total" style="display:block;margin-bottom:8px">${esc(tgLabel(t))}考试日期
+      <input type="date" id="plDate_${esc(t)}" value="${esc((tgCfg.dates || {})[t] || "")}" style="width:auto"/></label>`).join("")
+    : `<label class="g-total" style="display:block;margin-bottom:8px">考试日期
+      <input type="date" id="plExam" value="${esc(examDate)}" style="width:auto"/></label>`;
+
   view.innerHTML = `
     <div class="page-head">
       <h2>能力雷达 & 学习计划</h2>
-      <p class="muted">五模块 + 综应一图看水平；按考试日期倒排，弱项自动加权</p>
+      <p class="muted">五模块 + 综应一图看水平；双考日程按每日分钟预算排期</p>
     </div>
     <div class="card">
       <h3 class="sec">能力雷达</h3>
@@ -1218,20 +1269,21 @@ async function renderPlan() {
     </div>
     <div class="card">
       <h3 class="sec">生成 / 更新计划</h3>
-      <label class="g-total" style="display:block;margin-bottom:8px">考试日期
-        <input type="date" id="plExam" value="${esc(examDate)}" style="width:auto"/></label>
-      <div style="display:flex;gap:10px;margin-bottom:10px">
+      ${mDateInputs}
+      <div style="display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+        <label class="g-total">每日分钟 <input type="number" id="plMinutes" value="${plan.daily_minutes || 45}" min="5" max="600" style="width:64px"/></label>
+        <label class="g-total">主攻:第二 <input type="text" id="plRatio" value="${(plan.ratio || [2, 1]).join(":")}" style="width:52px"/></label>
         <label class="g-total">天数 <input type="number" id="plDays" value="14" min="1" max="60" style="width:64px"/></label>
         <label class="g-total">每日题量 <input type="number" id="plDaily" value="30" min="10" max="200" step="5" style="width:72px"/></label>
       </div>
       <button class="btn btn-primary btn-block" id="plGen">生成计划</button>
       <p class="muted" style="font-size:calc(12px * var(--fs));line-height:1.8;margin-top:8px">
-        按「真题模块占比 × 弱项系数」分配题量；考点取掌握度红/黄高频考点轮换。<br/>
-        填考试日期会按剩余天数压缩，并在考前一天安排全真模考。
+        每日分钟先扣到期复习与共通复测，剩余按主攻∶第二目标（默认 2∶1）分配；目标内按年度模板占比 × 弱项系数归一化，政治理论独立模块。
       </p>
       <div id="plStat" class="muted" style="font-size:calc(12.5px * var(--fs));margin-top:8px">
         当前计划：共 <b>${summary.total}</b> 题 · 已完成 <b>${summary.done}</b> 题（${Math.round((summary.rate || 0) * 100)}%）
       </div>
+      <div id="plNotice" class="muted" style="font-size:calc(12px * var(--fs));margin-top:6px;color:var(--amber)"></div>
     </div>
     <div class="card">
       <h3 class="sec">计划表</h3>
@@ -1241,54 +1293,98 @@ async function renderPlan() {
   function drawStat() {
     $("#plStat").innerHTML = `当前计划：共 <b>${summary.total}</b> 题 · 已完成 <b>${summary.done}</b> 题（${Math.round((summary.rate || 0) * 100)}%）`;
   }
+  function drawNotice() {
+    const parts = [];
+    lastArchived.forEach(a => parts.push(`已归档 ${tgLabel(a.target)}：${a.reason || "考试日期已过"}`));
+    lastConflicts.forEach(c => parts.push(c.message || "两考模考时段冲突"));
+    const daySum = lastDays.find(d => d.day === todayStr);
+    if (daySum && daySum.coverage) {
+      const cov = daySum.coverage;
+      const labels = Object.keys(cov).filter(k => k !== "total")
+        .map(k => `${tgLabel(k)} ${cov[k]} 分钟`).join(" · ");
+      parts.push(`今日预算 ${daySum.budget} 分钟：共通 ${daySum.common_minutes} 分钟 · ${labels}`);
+    }
+    $("#plNotice").textContent = parts.join("；");
+  }
   function draw() {
     const byDay = {};
     items.forEach(it => (byDay[it.day] = byDay[it.day] || []).push(it));
     const days = Object.keys(byDay).sort();
     $("#planBody").innerHTML = days.length ? days.map(day => {
       const list = byDay[day];
-      const tot = list.reduce((a, b) => a + b.n, 0);
-      const dn = list.filter(x => x.done).reduce((a, b) => a + b.n, 0);
+      const tot = list.reduce((a, b) => a + (b.minutes || b.n || 0), 0);
+      const dn = list.filter(x => x.done).reduce((a, b) => a + (b.minutes || b.n || 0), 0);
       const all = list.every(x => x.done);
+      const sum = lastDays.find(d => d.day === day);
+      const cov = sum && sum.coverage ? Object.keys(sum.coverage).filter(k => k !== "total")
+        .map(k => `${tgLabel(k)} ${sum.coverage[k]}分`).join(" · ") : "";
       return `<div class="pl-day ${day === todayStr ? "today" : ""}">
         <div class="pl-day-head"><b>${day}${day === todayStr ? " · 今天" : ""}</b>
-          <span class="pl-prog">${dn}/${tot} 题 ${all ? "✅" : ""}</span></div>
-        ${list.map(it => `
+          <span class="pl-prog">${sum ? `预算 ${sum.budget} 分 · ` : ""}${dn}/${tot} ${all ? "✅" : ""}${cov ? ` · 覆盖 ${cov}` : ""}</span></div>
+        ${list.map(it => {
+          const tgTxt = it.common ? "共通" : (it.targets || []).map(tgLabel).join("+") || "";
+          return `
           <label class="pl-item ${it.done ? "done" : ""}">
-            <input type="checkbox" data-day="${day}" data-module="${esc(it.module)}" ${it.done ? "checked" : ""}/>
+            <input type="checkbox" data-task="${esc(it.task_id || "")}" data-day="${day}" data-module="${esc(it.module)}" ${it.done ? "checked" : ""}/>
             <span class="pl-mod">${esc(it.module)}</span>
-            <span class="pl-n">${it.n}题</span>
+            ${tgTxt ? `<span class="tag">${esc(tgTxt)}</span>` : ""}
+            <span class="pl-n">${it.minutes ? it.minutes + "分" : it.n + "题"}</span>
+            ${it.locked ? `<span class="pl-kd">已锁定</span>` : ""}
             ${it.module === "模考" ? `<span class="pl-kd">全真模考</span>` : (it.kaodian ? `<span class="pl-kd">${esc(it.kaodian)}</span>` : `<span class="pl-kd"></span>`)}
-            ${it.module === "模考" ? "" : `<a class="pl-go" href="#/paper/${encodeURIComponent(it.module)}">去练</a>`}
-          </label>`).join("")}
+            ${it.module === "模考" || it.kind === "essay" ? "" : `<a class="pl-go" href="#/paper/${encodeURIComponent(it.module)}">去练</a>`}
+          </label>`;
+        }).join("")}
       </div>`;
     }).join("") : `<p class="muted">还没有计划，点上方「生成计划」</p>`;
     $$("#planBody .pl-item input").forEach(cb => cb.onchange = async () => {
-      const it = items.find(x => x.day === cb.dataset.day && x.module === cb.dataset.module);
+      const it = items.find(x => (cb.dataset.task && x.task_id === cb.dataset.task)
+        || (!cb.dataset.task && x.day === cb.dataset.day && x.module === cb.dataset.module));
       if (it) it.done = cb.checked ? 1 : 0;
-      const r = await api("/api/study-plan/toggle",
-        { day: cb.dataset.day, module: cb.dataset.module, done: cb.checked });
+      const payload = { day: cb.dataset.day, module: cb.dataset.module, done: cb.checked };
+      if (cb.dataset.task) payload.task_id = cb.dataset.task;
+      const r = await api("/api/study-plan/toggle", payload);
+      if (r && r.code === "ambiguous") {
+        const names = (r.choices || []).map(c => `${(c.targets || []).map(tgLabel).join("+") || "共通"}#${c.task_id}`).join("、");
+        toast("同日同名任务有多项：" + names);
+      }
       if (r && r.summary) { summary = r.summary; drawStat(); }
       draw();
       syncPlanState(todayStr, summary.done, summary.total);   // N2：完成度变化即时同步
-      syncWidget($("#plExam").value || examDate, summary.done, summary.total);   // G8
+      syncWidget(($("#plExam") && $("#plExam").value) || examDate, summary.done, summary.total);   // G8
     });
   }
   draw();
+  drawNotice();
 
   $("#plGen").onclick = async () => {
     const btn = $("#plGen"); btn.disabled = true; btn.textContent = "生成中…";
     try {
-      const r = await api("/api/study-plan/generate", {
-        exam_date: $("#plExam").value || "",
+      const ratio = ($("#plRatio").value || "2:1").split(/[:：/]/).map(x => +x || 0);
+      const payload = {
         days: +$("#plDays").value || 14,
         daily_n: +$("#plDaily").value || 30,
-      });
+        daily_minutes: +$("#plMinutes").value || 45,
+        ratio: ratio.length >= 2 ? ratio : [2, 1],
+      };
+      if (activeTargets.length) {
+        const dates = {};
+        activeTargets.forEach(t => {
+          const el = document.getElementById("plDate_" + t);
+          if (el) dates[t] = el.value || "";
+        });
+        payload.exam_dates = dates;
+      } else {
+        payload.exam_date = ($("#plExam") && $("#plExam").value) || "";
+      }
+      const r = await api("/api/study-plan/generate", payload);
       items = r.items || [];
       if (r.summary) summary = r.summary;
-      drawStat(); draw();
+      lastDays = r.days || [];
+      lastConflicts = r.conflicts || [];
+      lastArchived = r.archived || [];
+      drawStat(); draw(); drawNotice();
       syncPlanState(todayStr, summary.done, summary.total);   // N2：新计划即刻同步
-      syncWidget($("#plExam").value || "", summary.done, summary.total);   // G8
+      syncWidget(examDate, summary.done, summary.total);   // G8
       toast("✅ 计划已生成");
     } catch (e) { toast("生成失败：" + e.message); }
     btn.disabled = false; btn.textContent = "生成计划";

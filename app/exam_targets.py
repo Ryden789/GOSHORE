@@ -241,6 +241,10 @@ PAPER_TEMPLATES: dict[tuple[str, str, str], dict] = {
 }
 
 
+DATE_SOURCES = ("official", "estimated", "user", "unknown")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
 def default_targets() -> dict:
     """旧用户默认沿用事业单位 C 类选择（直到主动切换）。"""
     return {
@@ -248,7 +252,33 @@ def default_targets() -> dict:
         "secondary": "",
         "papers": {"shiye_c": "c"},
         "years": {"shiye_c": "2026"},
+        "dates": {"shiye_c": ""},
+        "date_sources": {"shiye_c": "unknown"},
     }
+
+
+def _valid_date(value) -> str:
+    """考试日期只接受 YYYY-MM-DD 或空串（未定），其余一律视为未定。"""
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    if not _DATE_RE.match(s):
+        return ""
+    try:
+        import datetime as _dt
+        _dt.date.fromisoformat(s)
+    except ValueError:
+        return ""
+    return s
+
+
+def _valid_source(value, has_date: bool) -> str:
+    s = str(value or "").strip().lower()
+    if s not in DATE_SOURCES:
+        return "user" if has_date else "unknown"
+    if not has_date:
+        return "unknown"
+    return s
 
 
 def _valid_paper(target: str, paper) -> str:
@@ -284,13 +314,21 @@ def normalize_targets(value) -> dict:
     active = [primary] + ([secondary] if secondary else [])
     papers_in = value.get("papers") if isinstance(value.get("papers"), dict) else {}
     years_in = value.get("years") if isinstance(value.get("years"), dict) else {}
+    dates_in = value.get("dates") if isinstance(value.get("dates"), dict) else {}
+    sources_in = value.get("date_sources") if isinstance(value.get("date_sources"), dict) else {}
     papers: dict[str, str] = {}
     years: dict[str, str] = {}
+    dates: dict[str, str] = {}
+    date_sources: dict[str, str] = {}
     for t in active:
         papers[t] = _valid_paper(t, papers_in.get(t))
         years[t] = _valid_year(t, years_in.get(t, TARGETS[t].get("rule_year", "")))
+        d = _valid_date(dates_in.get(t))
+        dates[t] = d
+        date_sources[t] = _valid_source(sources_in.get(t), bool(d))
     return {"primary": primary, "secondary": secondary,
-            "papers": papers, "years": years}
+            "papers": papers, "years": years,
+            "dates": dates, "date_sources": date_sources}
 
 
 def target_info(target: str) -> dict | None:

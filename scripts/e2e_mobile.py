@@ -2950,6 +2950,9 @@ def check_browser():
             pd.fill("#topicAnswer", "桌面国考地市半篇草稿")
             pd.wait_for_timeout(900)
             pd.locator("#topicTaskTabs a[href='#/topics/waste-E']").click()
+            pd.wait_for_function(
+                "() => location.hash.endsWith('/topics/waste-E') && !!document.getElementById('topicAnswer')",
+                timeout=12000)
             pd.wait_for_selector("#topicAnswer", timeout=12000)
             pd.wait_for_function(
                 "() => { const a = document.getElementById('topicAnswer');"
@@ -2957,7 +2960,7 @@ def check_browser():
                 timeout=10000)
             pd.locator("#topicTaskTabs a[href='#/topics/waste-B']").click()
             pd.wait_for_function(
-                "() => document.getElementById('topicAnswer') && document.getElementById('topicAnswer').value === '桌面国考地市半篇草稿'",
+                "() => location.hash.endsWith('/topics/waste-B') && document.getElementById('topicAnswer') && document.getElementById('topicAnswer').value === '桌面国考地市半篇草稿'",
                 timeout=10000)
             pd.close()
 
@@ -3009,10 +3012,16 @@ def check_browser():
             pm.fill("#mTopicAnswer", "手机区考旗县半篇草稿")
             pm.wait_for_timeout(900)
             pm.locator("#mTopicTasks a[href='#/topics/waste-B']").click()
+            pm.wait_for_function(
+                "() => location.hash.endsWith('/topics/waste-B') && !!document.getElementById('mTopicAnswer')",
+                timeout=12000)
             pm.wait_for_selector("#mTopicAnswer", timeout=12000)
             pm.fill("#mTopicAnswer", "手机国考地市半篇草稿")
             pm.wait_for_timeout(900)
             pm.locator("#mTopicTasks a[href='#/topics/waste-E']").click()
+            pm.wait_for_function(
+                "() => location.hash.endsWith('/topics/waste-E') && !!document.getElementById('mTopicAnswer')",
+                timeout=12000)
             pm.wait_for_function(
                 "() => document.getElementById('mTopicAnswer') && document.getElementById('mTopicAnswer').value === '手机区考旗县半篇草稿'",
                 timeout=10000)
@@ -3029,6 +3038,146 @@ def check_browser():
                    "桌面与手机入口及工作区闭环均通过")
         except Exception as e:
             record(False, TOPIC_NAME, f"异常[{stage}]：{e}")
+
+        # ============================================================
+        # EXAM-P1-002：双考日程 / 换题复测 / 分目标周报
+        # ============================================================
+        DUAL_NAME = "EXAM-P1-002 双考日程复测与分目标周报"
+        problems = []
+        stage = "init"
+        try:
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "guokao", "secondary": "neimenggu",
+                "papers": {"guokao": "city", "neimenggu": "county"},
+                "years": {"guokao": "2026", "neimenggu": "2026"},
+                "dates": {"guokao": "2027-06-01", "neimenggu": "2027-07-01"}}})
+            # 1) 接口：双目标预算排期 / 覆盖 / 独立勾选 / 幂等
+            code, gen = http_post("/api/study-plan/generate", {
+                "days": 2, "daily_minutes": 45, "idempotency_key": "e2e-p1-002",
+                "common_tasks": [],
+                "candidates": {
+                    "guokao": [{"module": "资料分析", "n": 5, "minutes": 30}],
+                    "neimenggu": [{"module": "言语理解", "n": 5, "minutes": 15}],
+                }})
+            day0 = (gen.get("days") or [{}])[0]
+            cov = day0.get("coverage") or {}
+            if (code != 200 or not gen.get("tasks") or day0.get("budget") != 45
+                    or cov.get("guokao") != 30 or cov.get("neimenggu") != 15
+                    or cov.get("total") != 45):
+                problems.append(f"双目标预算排期异常：HTTP {code} budget={day0.get('budget')} cov={cov}")
+            code, gen_b = http_post("/api/study-plan/generate", {
+                "days": 2, "daily_minutes": 45, "idempotency_key": "e2e-p1-002",
+                "common_tasks": [],
+                "candidates": {
+                    "guokao": [{"module": "资料分析", "n": 5, "minutes": 30}],
+                    "neimenggu": [{"module": "言语理解", "n": 5, "minutes": 15}],
+                }})
+            if not gen_b.get("replayed"):
+                problems.append("重复生成未幂等返回同一份计划")
+            tasks = gen.get("tasks") or []
+            if len({t.get("task_id") for t in tasks}) != len(tasks):
+                problems.append("任务稳定标识重复")
+            tid = tasks[0].get("task_id") if tasks else ""
+            code, tg = http_post("/api/study-plan/toggle", {
+                "day": tasks[0].get("day"), "module": tasks[0].get("module"),
+                "done": True, "task_id": tid})
+            if not tg.get("ok"):
+                problems.append("task_id 独立勾选失败")
+            # 预算预览
+            code, pv = http_post("/api/study-plan/preview", {
+                "day": day0.get("day"), "daily_minutes": 5})
+            if code != 200 or not pv.get("ok"):
+                problems.append(f"预算变更预览异常：HTTP {code}")
+            # 事件幂等 + 分目标周报
+            ev = {"events": [{
+                "event_id": "e2e-p1-002-ev1", "kind": "first", "correct": True,
+                "target": "guokao", "module": "资料分析", "occurred_at": time.time()}]}
+            code, e1 = http_post("/api/plan-events", ev)
+            code, e2 = http_post("/api/plan-events", ev)
+            if e1.get("inserted") != 1 or e2.get("replayed") != 1:
+                problems.append(f"事件幂等异常：{e1.get('inserted')}/{e2.get('replayed')}")
+            code, rep = http_get("/api/report/weekly?target=guokao")
+            pm = rep.get("plan_metrics") or {}
+            if (code != 200 or (pm.get("first_answer") or {}).get("ok") != 1
+                    or rep.get("target") != "guokao"):
+                problems.append(f"分目标周报异常：{pm.get('first_answer')}")
+            code, rt = http_get("/api/study-plan/retest?task_id=waste-E&capability="
+                                + urllib.parse.quote("办理渠道"))
+            if code != 200 or not rt.get("ok"):
+                problems.append(f"申论换材料复测接口异常：HTTP {code}")
+
+            # 2) 桌面端：计划页双目标控件与覆盖提示；周报目标切换
+            stage = "desktop-plan"
+            pd = browser.new_page(viewport={"width": 1440, "height": 900})
+            watch(pd)
+            pd.add_init_script(INIT_JS)
+            pd.goto(BASE + "/index.html#/plan", wait_until="domcontentloaded", timeout=30000)
+            pd.wait_for_selector("#plMinutes", timeout=15000)
+            pd.wait_for_function(
+                "() => !!document.getElementById('plDate_guokao') && !!document.getElementById('plDate_neimenggu')",
+                timeout=10000)
+            pd.fill("#plMinutes", "45")
+            pd.locator("#plGen").click()
+            pd.wait_for_function(
+                "() => { const n = document.getElementById('plNotice');"
+                " return !!n && n.innerText.includes('今日预算 45 分钟'); }",
+                timeout=15000)
+            stage = "desktop-report"
+            pd.wait_for_timeout(300)
+            pd.evaluate("location.hash = '#/report'")
+            pd.wait_for_selector("#rpTabs button[data-target='guokao']", timeout=15000)
+            pd.wait_for_function(
+                "() => (document.body.innerText || '').includes('独立首答正确率')",
+                timeout=12000)
+            pd.locator("#rpTabs button[data-target='guokao']").click()
+            pd.wait_for_function(
+                "() => (document.body.innerText || '').includes('1/1（100%）')",
+                timeout=12000)
+            pd.wait_for_timeout(300)
+            pd.close()
+
+            # 3) 手机端：计划页分钟预算；周报先待处理再展开明细
+            stage = "mobile-plan"
+            pm2 = browser.new_page(viewport={"width": 390, "height": 844})
+            watch(pm2)
+            pm2.add_init_script(INIT_JS)
+            pm2.goto(BASE + "/m/#/plan", wait_until="domcontentloaded", timeout=30000)
+            pm2.wait_for_selector("#plMinutes", timeout=15000)
+            pm2.fill("#plMinutes", "45")
+            pm2.locator("#plGen").click()
+            pm2.wait_for_function(
+                "() => { const n = document.getElementById('plNotice');"
+                " return !!n && n.innerText.includes('今日预算 45 分钟'); }",
+                timeout=15000)
+            stage = "mobile-report"
+            pm2.evaluate("location.hash = '#/report'")
+            pm2.wait_for_selector("#mRpTodo", timeout=15000)
+            pm2.wait_for_function(
+                "() => (document.getElementById('mRpTodo') || {}).innerText?.includes('本周还需处理什么')",
+                timeout=10000)
+            hidden = pm2.evaluate(
+                "() => (document.getElementById('mRpDetail') || {}).style?.display === 'none'")
+            if not hidden:
+                problems.append("手机周报明细未默认收起")
+            pm2.locator("#mRpToggle").click()
+            pm2.wait_for_function(
+                "() => { const d = document.getElementById('mRpDetail');"
+                " return !!d && d.style.display !== 'none' && d.innerText.includes('独立首答正确率'); }",
+                timeout=10000)
+            pm2.wait_for_timeout(300)
+            pm2.close()
+            if errs:
+                problems.append("页面 JS 错误：" + "；".join(errs[:3]))
+            http_post("/api/settings", {"exam_targets": {
+                "primary": "shiye_c", "secondary": "",
+                "papers": {"shiye_c": "c"}, "years": {"shiye_c": "2026"}}})
+            record(not problems, DUAL_NAME,
+                   "；".join(problems[:6]) if problems else
+                   "双目标 45 分钟预算与覆盖、稳定 task_id 独立勾选、重复生成幂等、"
+                   "预算变更预览、事件去重与分目标周报、换材料复测接口、"
+                   "桌面双目标计划与周报切换、手机待处理优先与明细展开均通过")
+        except Exception as e:
+            record(False, DUAL_NAME, f"异常[{stage}]：{e}")
 
         browser.close()
 

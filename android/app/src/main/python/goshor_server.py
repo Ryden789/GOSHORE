@@ -16,7 +16,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, topics_service, variant, wordfill, xingce_notes, zy_notes
+from app import accounts, ai, argument, attach, config, db, essay_rubric, exam_targets, formula_drill, importer, interview, kb, knowledge, note_weak, ocr, plan_service, planner, print_export, share, shenlun_notes, speedcalc, sync_webdav, topics_service, variant, wordfill, xingce_notes, zy_notes
 
 # 运行路径（Java 注入）
 _DB_PATH: Path = Path("")
@@ -1079,11 +1079,20 @@ class _Handler(BaseHTTPRequestHandler):
                         self._json(it)
             elif path == "/api/study-plan":
                 today = _today_str()
-                self._json({"items": db.list_study_plan(),
-                            "summary": db.study_plan_summary(today),
-                            "today": today,
-                            # N3：计划页预填已保存的考试日期
-                            "exam_date": _mobile_load_settings().get("exam_date", "") or ""})
+                payload = plan_service.study_plan_payload(
+                    _mobile_load_settings(), today)
+                self._json({"exam_date": payload.get("exam_date", ""), **payload})
+            elif path == "/api/study-plan/retest":
+                if q("task_id") or q("capability"):
+                    self._json(plan_service.essay_retest(
+                        task_id=q("task_id"), capability=q("capability")))
+                else:
+                    self._json(plan_service.retest_candidates(
+                        origin_doc_id=int(q("origin_doc_id") or 0),
+                        module=q("module"), kaodian=q("kaodian"),
+                        target=q("target"), paper=q("paper"), year=q("year"),
+                        difficulty=q("difficulty"), capability=q("capability"),
+                        limit=int(q("limit") or 10)))
             elif path == "/api/study-time":
                 # 与桌面端同构（桌面首页 / 周报都会读它）；此前漏注册，
                 # 桌面页在移动服务上会 404 —— 顺带补齐。
@@ -1190,7 +1199,8 @@ class _Handler(BaseHTTPRequestHandler):
                     min(500, int(q("limit") or "100")),
                     int(q("offset") or "0")))
             elif path == "/api/report/weekly":
-                self._json(db.weekly_report())
+                self._json(plan_service.weekly_report_payload(
+                    q("target") or "all"))
             elif path == "/api/speed/type-stats":
                 self._json({"items": db.speed_type_stats()})
             elif path == "/api/speed/history":
@@ -1610,11 +1620,38 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
             elif path == "/api/study-plan/generate":
                 self._json(self._study_plan_generate(b))
+            elif path == "/api/study-plan/preview":
+                self._json(plan_service.preview_budget_change(
+                    str(b.get("day") or ""), int(b.get("daily_minutes") or 0),
+                    str(b.get("target") or "")))
             elif path == "/api/study-plan/toggle":
-                ok = db.toggle_study_plan(
-                    b.get("day", ""), b.get("module", ""), bool(b.get("done", True)))
                 today = _today_str()
-                self._json({"ok": ok, "summary": db.study_plan_summary(today)})
+                tid = str(b.get("task_id") or "")
+                if tid:
+                    ok = db.toggle_plan_task(tid, bool(b.get("done", True)))
+                    self._json({"ok": ok, "summary": db.study_plan_summary(today)})
+                else:
+                    choices = db.plan_toggle_choices(
+                        str(b.get("day") or ""), str(b.get("module") or ""))
+                    if len(choices) > 1:
+                        self._json({
+                            "ok": False, "code": "ambiguous",
+                            "error": "同日同名任务有多项，请选择具体任务",
+                            "choices": [{"task_id": c["task_id"],
+                                         "targets": c.get("targets") or [],
+                                         "kind": c.get("kind"),
+                                         "minutes": c.get("minutes"),
+                                         "module": c.get("module")} for c in choices],
+                            "summary": db.study_plan_summary(today)})
+                    else:
+                        ok = db.toggle_study_plan(
+                            str(b.get("day") or ""), str(b.get("module") or ""),
+                            bool(b.get("done", True)))
+                        self._json({"ok": ok, "summary": db.study_plan_summary(today)})
+            elif path == "/api/plan-events":
+                with _lock:
+                    res = db.record_plan_events(b.get("events") or [])
+                self._json(res)
             elif path == "/api/interview/grade":
                 self._interview_grade(b)
             elif path == "/api/topics/drafts":
@@ -2204,30 +2241,60 @@ class _Handler(BaseHTTPRequestHandler):
             daily_n = int(b.get("daily_n", 30))
         except (TypeError, ValueError):
             daily_n = 30
-        radar = db.ability_radar()
-        pool = {}
-        for m in planner.MODULE_WEIGHT:
-            rows = db.kaodian_mastery(m)
-            pool[m] = [r["kaodian"] for r in rows
-                       if r.get("level") in ("red", "amber")
-                       and r.get("total", 0) >= 3][:8]
-        # N3：优先本次传入，否则回落到已保存的考试日期；非法值一律当「没设」
-        exam_date = (b.get("exam_date") or "").strip() or (
-            _mobile_load_settings().get("exam_date", "") or "")
+
+        def _pool():
+            pool = {}
+            for m in planner.MODULE_WEIGHT:
+                rows = db.kaodian_mastery(m)
+                pool[m] = [r["kaodian"] for r in rows
+                           if r.get("level") in ("red", "amber")
+                           and r.get("total", 0) >= 3][:8]
+            return pool
+
+        payload = dict(b)
+        payload["days"] = days
+        payload["daily_n"] = daily_n
+        # 旧题量方式（不传 daily_minutes）：保持原单目标算法与日期回落
+        if not payload.get("daily_minutes") and not payload.get("dual"):
+            exam_date = (b.get("exam_date") or "").strip() or (
+                _mobile_load_settings().get("exam_date", "") or "")
+            if db.exam_days_left(exam_date) is None:
+                exam_date = ""
+            else:
+                _mobile_save_settings({"exam_date": exam_date})
+            items = planner.build_plan(
+                db.ability_radar(), exam_date=exam_date,
+                days=max(1, min(60, days)), daily_n=max(10, min(200, daily_n)),
+                kaodian_pool=_pool())
+            with _lock:
+                n = db.save_study_plan(items)
+            today = _today_str()
+            return {"ok": True, "n": n, "items": db.list_study_plan(),
+                    "summary": db.study_plan_summary(today), "today": today,
+                    "exam_date": exam_date}
+        st = _mobile_load_settings()
+        patch = plan_service.settings_patch_from_payload(payload, st)
+        exam_date = (str(b.get("exam_date") or "").strip()
+                     or (st.get("exam_date", "") or ""))
         if db.exam_days_left(exam_date) is None:
             exam_date = ""
-        else:
+        if patch.get("exam_targets"):
+            _mobile_save_settings(patch)
+            st = _mobile_load_settings()
+        elif exam_date:
             _mobile_save_settings({"exam_date": exam_date})
-        items = planner.build_plan(
-            radar, exam_date=exam_date,
-            days=max(1, min(60, days)), daily_n=max(10, min(200, daily_n)),
-            kaodian_pool=pool)
+            if patch:
+                _mobile_save_settings(patch)
+                st = _mobile_load_settings()
+        elif patch:
+            _mobile_save_settings(patch)
+            st = _mobile_load_settings()
         with _lock:
-            n = db.save_study_plan(items)
-        today = _today_str()
-        return {"ok": True, "n": n, "items": db.list_study_plan(),
-                "summary": db.study_plan_summary(today), "today": today,
-                "exam_date": exam_date}
+            res = plan_service.generate(payload, st, legacy_builder=_pool)
+        if not res.get("legacy"):
+            res["today"] = _today_str()
+            res["exam_date"] = exam_date
+        return res
 
     # ---- 综应免 Key 对照自评（与 AI 批改同一落库路径） ----
 
