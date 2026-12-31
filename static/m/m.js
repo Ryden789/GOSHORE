@@ -362,7 +362,14 @@ function clearAllTimers() {
   activeTimers.length = 0;
 }
 
+/* 路由代次：每次切页自增。异步渲染函数在 await 返回后先查 routeAlive()，
+   代次已变就丢弃本次写入——否则慢接口（首页 stats/study-plan、练习页 facets 等）
+   晚到时会把用户已经切到的新页面覆盖回旧页面（表现为「点不动 / 闪回旧页」）。 */
+let routeSeq = 0;
+const routeAlive = seq => seq === routeSeq;
+
 function route() {
+  const mySeq = ++routeSeq;
   closeGuide(true);   // 引导蒙层只服务首页，切换页面即收起
   clearHintBar();     // 操作速记只服务答题场景，切页即收起（不记为已看）
   inRun = false;
@@ -396,8 +403,12 @@ function route() {
   view.innerHTML = routeLoadingMarkup(name);
   view.classList.add("route-loading");
   Promise.resolve(go(arg))
-    .then(() => { view.classList.remove("route-loading"); animIn(view); })
+    .then(() => {
+      if (mySeq !== routeSeq) return;   // 旧路由的渲染迟到：不动新页面
+      view.classList.remove("route-loading"); animIn(view);
+    })
     .catch(e => {
+      if (mySeq !== routeSeq) return;
       view.classList.remove("route-loading");
       view.innerHTML = `<div class="card">加载失败：${esc(e.message)}<br><br>
         <button class="btn btn-block" onclick="route()">重试</button></div>`;
@@ -1879,10 +1890,12 @@ function maybeOnboard() {
 }
 
 async function renderLearningSummary() {
+  const seq = routeSeq;
   const [s, pl, drafts, cfg, tgt] = await Promise.all([
     api("/api/stats"), api("/api/study-plan"), DraftPaper.list(),
     api("/api/settings").catch(() => null),   // UX-02：读 AI 配置状态；失败不影响首页
     api("/api/exam-targets").catch(() => null)]);   // EXAM-P0：当前备考目标
+  if (!routeAlive(seq)) return null;   // 已切走：丢弃迟到的首页渲染
   const targetCatalog = tgt && tgt.catalog;
   const targetCurrent = tgt && tgt.current;
   window.__mExamTargets = { catalog: targetCatalog, current: targetCurrent };
@@ -2224,6 +2237,7 @@ const FORMULA_TYPES = [
 ];
 
 async function renderPractice(auto = "") {
+  const seq = routeSeq;
   const [facets, stats, drafts, tgt] = await Promise.all([
     (mFacetsCache ? Promise.resolve(mFacetsCache)
       : api("/api/facets").then(f => (mFacetsCache = f))),
@@ -2231,6 +2245,7 @@ async function renderPractice(auto = "") {
     DraftPaper.list(),
     api("/api/exam-targets").catch(() => null)
   ]);
+  if (!routeAlive(seq)) return;   // 已切走：不覆盖新页面
   const targetCatalog = tgt && tgt.catalog;
   const targetCurrent = tgt && tgt.current;
   window.__mExamTargets = { catalog: targetCatalog, current: targetCurrent };
@@ -2762,6 +2777,7 @@ async function renderPractice(auto = "") {
    （桌面与移动共用同一判分口径），由 index.html 在本文件之前加载。 */
 
 async function runPaper(ids, opt = {}) {
+  const seq = routeSeq;
   inRun = true;
   runFrom = location.hash;
   Pomo.mount();
@@ -2782,6 +2798,7 @@ async function runPaper(ids, opt = {}) {
   }
 
   const res = await api("/api/docs/batch", { ids });
+  if (!routeAlive(seq)) return;   // 加载期间已切走：不把做题页盖到新页面上
   const docs = res.items || [];
   if (!docs.length) { view.innerHTML = `<div class="empty">题目加载失败</div>`; return; }
 
@@ -9597,7 +9614,10 @@ boot();
 
 /* ---------- 功能排版：移动端首页和分类中心 ---------- */
 async function renderHome() {
-  const {s} = await renderLearningSummary();
+  const seq = routeSeq;
+  const res = await renderLearningSummary();
+  if (!routeAlive(seq) || !res) return;
+  const {s} = res;
   const take = sel => view.querySelector(sel);
   const setup = take("#setupCard"), countdown=take(".countdown"), daily=take(".daily-door:not(#bkGuide)"), backup=take("#bkGuide");
   const targetBox = take("#mHomeTarget");
@@ -9679,11 +9699,13 @@ async function renderReviewCenter(){
   await draw();
 }
 async function renderTrainingCenter(tab){
+  const seq = routeSeq;
   if(!["xingce","essay","interview","share"].includes(tab))tab="xingce";
   if(tab!=="xingce"){
     view.innerHTML=StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。",true)+StudyLayout.tabs(tab,true)+StudyLayout.cards(tab,true);return;
   }
   await renderPractice();
+  if (!routeAlive(seq)) return;   // 已切走：不搬运新页面的节点
   const nodes=[...view.children];
   const frame=document.createElement("div");
   frame.innerHTML=`${StudyLayout.header("练习中心","选择训练科目，按自己的节奏开始练习。",true)}${StudyLayout.tabs(tab,true)}

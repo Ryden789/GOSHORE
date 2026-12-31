@@ -865,7 +865,20 @@ def check_browser():
             record(not problems, "G3 题目笔记（移动）：写/落盘/集中浏览/删除",
                    "；".join(problems) if problems else f"题 {note_id}，列表 {rows} 条")
         except Exception as e:
-            record(False, "G3 题目笔记（移动）", f"异常（{step}）：{e}")
+            diag = ""
+            try:
+                diag = pg.evaluate("""() => JSON.stringify({
+                  hash: location.hash,
+                  pGo: !!document.getElementById('pGo'),
+                  pMsg: (document.getElementById('pMsg') || {}).textContent,
+                  toast: (document.getElementById('toast') || {}).textContent,
+                  note: !!document.getElementById('noteToggle'),
+                  view: ((document.getElementById('view') || {}).innerText || '').slice(0, 120),
+                })""")
+            except Exception as de:
+                diag = f"diag失败:{de}"
+            record(False, "G3 题目笔记（移动）",
+                   f"异常（{step}）：{e} | diag={diag} | js={js_errors[-3:]}")
 
         # ---- G4 单手翻题（移动端）：底部操作条 + 滑动翻题
         try:
@@ -904,7 +917,20 @@ def check_browser():
             record(not problems, "G4 单手翻题（移动）：底部操作条 + 左右滑动",
                    "；".join(problems) if problems else f"{pos0} → {pos1} → {pos2}")
         except Exception as e:
-            record(False, "G4 单手翻题（移动）", f"异常（{step}）：{e}")
+            diag = ""
+            try:
+                diag = pg.evaluate("""() => JSON.stringify({
+                  hash: location.hash,
+                  pGo: !!document.getElementById('pGo'),
+                  pMsg: (document.getElementById('pMsg') || {}).textContent,
+                  toast: (document.getElementById('toast') || {}).textContent,
+                  bar: !!document.getElementById('qBottomBar'),
+                  view: ((document.getElementById('view') || {}).innerText || '').slice(0, 120),
+                })""")
+            except Exception as de:
+                diag = f"diag失败:{de}"
+            record(False, "G4 单手翻题（移动）",
+                   f"异常（{step}）：{e} | diag={diag} | js={js_errors[-3:]}")
 
         # ---- 全路由遍历：零 JS 错误 + 恰好一次入场动画 + 动画时 DOM 已是目标页
         routes = pg.evaluate("Object.keys(ROUTES)")
