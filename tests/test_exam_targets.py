@@ -429,3 +429,74 @@ def test_static_query_cache_skips_recompute(seeded, monkeypatch):
     assert "政治理论" in seeded.facets()["modules"]
     monkeypatch.setattr(seeded, "_static_cached", seeded._static_cached)
     assert seeded.kaodian_tree("判断推理") == seeded.kaodian_tree("判断推理")
+
+# ---------------- 第二轮性能修复（组卷/开卷/统计） ----------------
+
+def test_random_paper_oversized_material_does_not_crash(seeded):
+    """资料分析整篇抽取超过 n 时不得用负数 LIMIT 把整库题都取回来。"""
+    conn = seeded.connect()
+    for j in range(6):
+        conn.execute(
+            "INSERT INTO documents(path,kind,qid,title,module,kaodian,material_fp,data) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (f"mat/{j}.md", "真题", f"mat-{j}", f"资料{j}", "资料分析",
+             "资料分析 / 基期量", "fp-big", json.dumps({"no": j + 1})))
+    conn.commit()
+    conn.close()
+    ids = seeded.random_paper("", "", 5)
+    assert len(ids) == 5 and len(set(ids)) == 5
+
+
+def test_module_where_matches_effective_module(seeded):
+    """索引友好的 _module_where 与原 _eff_module_sql=? 等价。"""
+    conn = seeded.connect()
+    try:
+        for mod in ("政治理论", "常识判断", "判断推理"):
+            frag, args = seeded._module_where(mod)
+            got = conn.execute(
+                f"SELECT id FROM documents WHERE kind='真题' AND {frag} ORDER BY id",
+                tuple(args)).fetchall()
+            want = conn.execute(
+                f"SELECT id FROM documents WHERE kind='真题' AND "
+                f"{seeded._eff_module_sql()}=? ORDER BY id", (mod,)).fetchall()
+            assert [r["id"] for r in got] == [r["id"] for r in want]
+    finally:
+        conn.close()
+
+
+def test_adaptive_pool_reflects_mastery_change_with_static_cache(seeded):
+    """题库基础池缓存不得把个人掌握度一起缓存：改掌握度后立刻反映。"""
+    pool1 = dict(seeded.adaptive_pool("判断推理"))
+    assert pool1 and all(v == seeded.MASTERY_DEFAULT for v in pool1.values())
+    conn = seeded.connect()
+    row = conn.execute(
+        "SELECT id, qid FROM documents WHERE module='判断推理' ORDER BY id LIMIT 1"
+    ).fetchone()
+    conn.execute(
+        "INSERT OR REPLACE INTO mastery(doc_id, qid, score, updated_at) VALUES(?,?,?,?)",
+        (row["id"], row["qid"], 0.0, 1.0))
+    conn.commit()
+    conn.close()
+    pool2 = dict(seeded.adaptive_pool("判断推理"))
+    assert pool2[row["id"]] == 0.0
+
+
+def test_exam_paper_cache_meta_and_ids(seeded):
+    """卷目元数据/题序缓存结果一致，题库写入后自动失效。"""
+    exam = "2026年国家公务员录用考试《行测》题（地市级网友回忆版）"
+    ids = seeded.exam_paper_ids(exam)
+    assert ids[:5] == [1, 2, 3, 4, 5]
+    meta = seeded.exam_paper_meta(exam)
+    assert meta["c"] == 24 and meta["target"] == "guokao"
+    filtered = seeded.list_exams_filtered(target="guokao", year="2026", paper="city")
+    assert filtered["total"] == 1
+    conn = seeded.connect()
+    conn.execute(
+        "INSERT INTO documents(path,kind,qid,title,module,kaodian,exam,data) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        ("p-extra", "真题", "extra-1", "追加题", "判断推理", "判断推理 / 图形推理",
+         exam, json.dumps({"no": 999})))
+    conn.commit()
+    conn.close()
+    assert seeded.exam_paper_meta(exam)["c"] == 25
+    assert len(seeded.exam_paper_ids(exam)) == 25

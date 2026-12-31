@@ -2752,11 +2752,16 @@ def start(db_path: str, img_dir: str, web_dir: str) -> int:
 
 
 def _warm_and_selfcheck() -> None:
-    """后台预热静态题库缓存（facets/考点树）后执行启动自检。"""
+    """后台预热静态题库缓存（facets/考点树/卷目目录/快速练习池）后执行启动自检。
+
+    手机端页面不调用 `/api/kaodian-list`（仅桌面组卷页用），因此不预热它，
+    避免启动后台白扫 6 万行抢占首屏 IO。
+    """
     try:
         db.facets()
         db.kaodian_tree("判断推理")
-        db.kaodian_list()
+        db.list_exams()
+        db.adaptive_pool()
     except Exception as e:  # 预热失败不影响服务，首次请求会按需重算
         print(f"[WARN] 静态题库缓存预热失败：{e}")
     _startup_selfcheck()

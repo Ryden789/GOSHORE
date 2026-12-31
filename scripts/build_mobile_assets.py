@@ -111,6 +111,10 @@ def _strip_and_vacuum(src: str, dst: str, version: int = 0,
         conn.execute(f"DROP TABLE IF EXISTS '{t}'")
     for t in PERSONAL_TABLES:
         conn.execute(f"DROP TABLE IF EXISTS '{t}'")
+    # 手机端共享库只读打开，运行时无法再建索引：构建时补 (kind, exam) 索引，
+    # 避免按套卷查题（exam_paper_ids / 留卷预览 / 卷目元数据）扫 6 万道真题。
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_docs_exam ON documents(kind, exam)")
     docs = conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
     if version > 0:
         conn.execute(
